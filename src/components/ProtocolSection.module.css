@@ -587,6 +587,48 @@
   cursor: not-allowed;
 }
 
+/* The levered way to open the same loan. Deliberately quieter than the primary
+   above it and deliberately not a fifth colour: leverage is the riskier of the
+   two doors out of this form, and a page that draws it louder than the plain one
+   is arguing for it. It sits under the CTA and reads as an alternative. */
+.levRow {
+  display: flex;
+  align-items: center;
+  gap: 0.4rem;
+  flex-wrap: wrap;
+}
+.levLbl {
+  font-size: 0.72rem;
+  font-weight: 500;
+  color: var(--p1-dim);
+  margin-right: 0.1rem;
+}
+.lev {
+  font: inherit;
+  font-weight: 700;
+  font-size: 0.78rem;
+  font-variant-numeric: tabular-nums;
+  padding: 0.3rem 0.62rem;
+  border: 1px solid color-mix(in srgb, var(--p1-ink) 22%, transparent);
+  border-radius: 999px;
+  background: transparent;
+  color: var(--p1-ink);
+  cursor: pointer;
+  line-height: 1.2;
+}
+.lev:hover:not(:disabled) {
+  border-color: var(--p1-accent);
+  color: var(--p1-accent);
+}
+.lev:focus-visible {
+  outline: 2px solid var(--p1-accent);
+  outline-offset: 2px;
+}
+.lev:disabled {
+  opacity: 0.4;
+  cursor: not-allowed;
+}
+
 /* ---------------- foot ---------------- */
 
 .foot {

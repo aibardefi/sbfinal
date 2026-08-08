@@ -129,6 +129,37 @@ export const lendingAbi = [
     ],
     outputs: [],
   },
+  /**
+   * The leverage loop, in one transaction, inside the lending contract itself.
+   *
+   * This is why there is no looper contract in this repo and no thirty-signature
+   * sequence behind the levered open. `_openPosition` is reached by a private
+   * jump rather than a CALL, so `msg.sender` is still the visitor and the
+   * position belongs to them — every ordinary path afterwards (`repay`,
+   * `addCollateral`, `withdrawCollateral`, `borrowCB`) works on it, and the
+   * site's Positions screen lists it like any other loan.
+   *
+   * Two properties matter to the screen that calls it. `loops` is a **ceiling**:
+   * the run stops early when borrow headroom converges to zero or the desk's $CB
+   * runs out, and `PositionLooped` reports how many iterations actually
+   * happened. And the trailing borrow is never swapped — it is transferred out
+   * exactly as a plain borrow would be, so the visitor ends holding some $CB.
+   *
+   * Slippage is deliberately not a parameter: each swap's floor comes from the
+   * same TWAP ticks that sized the borrow, times `BPS - maxSlippageBps`.
+   */
+  {
+    type: "function",
+    name: "openPositionLoop",
+    stateMutability: "nonpayable",
+    inputs: [
+      { name: "cToken", type: "address" },
+      { name: "collateralAmount", type: "uint256" },
+      { name: "targetLtvBps", type: "uint256" },
+      { name: "loops", type: "uint256" },
+    ],
+    outputs: [{ name: "positionId", type: "uint256" }],
+  },
   {
     type: "function",
     name: "borrowCB",
@@ -161,6 +192,8 @@ export const lendingAbi = [
   { type: "error", name: "NotPositionOwner", inputs: [] },
   { type: "error", name: "DustAmount", inputs: [] },
   { type: "error", name: "LtvTooHigh", inputs: [{ name: "ltvBps", type: "uint256" }] },
+  // Raised by `openPositionLoop` for a target of 0 or one above MAX_LTV_BPS.
+  { type: "error", name: "TargetLtvOutOfBounds", inputs: [{ name: "bps", type: "uint256" }] },
   { type: "error", name: "NotLiquidatable", inputs: [{ name: "ltvBps", type: "uint256" }] },
   {
     type: "error",

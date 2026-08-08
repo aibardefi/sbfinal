@@ -47,6 +47,7 @@ import { approvalStep, useTx, type Step } from "@/lib/tx";
 import { useWallet } from "@/lib/wallet";
 import { useEntrance } from "@/lib/useEntrance";
 import { ConnectPanel } from "./protocol/ConnectPanel";
+import { LEVERAGE_STEPS, LoopSetup, lockLabelOf } from "./protocol/LoopSetup";
 import s from "./ProtocolSection.module.css";
 import t from "./protocol/theme.module.css";
 
@@ -142,6 +143,10 @@ export function ProtocolSection() {
   const [soon, setSoon] = useState(false);
   const [copied, setCopied] = useState(false);
   const [watch, setWatch] = useState<WatchState>("idle");
+  /* Which multiple was pressed, and therefore whether the leverage sheet is up.
+     The multiple rather than a boolean, because the sheet derives its round
+     count from it and pressing a different one while it is open must re-derive. */
+  const [levering, setLevering] = useState<number>();
 
   /* The wallet is whole again — `Providers` owns the account, the chain and the
      panel's open state, so this screen no longer patches `connect` on the way
@@ -226,7 +231,13 @@ export function ProtocolSection() {
     ? undefined
     : market.data.paused
       ? "New borrowing is paused. Repaying and adding collateral still work."
-      : coin && !coin.enabled
+      : /* No $CB price means the contract cannot check any ratio, so every
+           borrow reverts at simulation. Said here rather than left to the
+           visitor to discover by pressing the button — `loadMarket` deliberately
+           carries on with a zero so the rest of the page still works. */
+        market.data.cbUnitWeth <= 0n
+        ? `${BORROWED} cannot be priced right now — its pool has not traded recently enough for the contract's average. Borrowing will refuse until it does; repaying and adding collateral are unaffected.`
+        : coin && !coin.enabled
         ? `${coin.symbol} is not being accepted for new loans at the moment.`
         : overBalance
           ? `That is more ${coin?.symbol ?? ""} than this wallet holds.`
@@ -715,6 +726,29 @@ export function ProtocolSection() {
                   {cta.label}
                 </button>
 
+                {/* The levered way to open the same loan, under the plain one and
+                    never in front of it. Each multiple is a *forecast* — what the
+                    rounds behind it come to at today's fees — so the modal shows
+                    the arithmetic and lets the count be changed before anything is
+                    signed. Hidden entirely while the form has no amount in it,
+                    because "3x" of nothing is not an offer. */}
+                {LIVE && lockWei > 0n && coin ? (
+                  <div className={s.levRow}>
+                    <span className={s.levLbl}>or open levered</span>
+                    {LEVERAGE_STEPS.map((m) => (
+                      <button
+                        key={m}
+                        type="button"
+                        className={s.lev}
+                        disabled={!ready}
+                        onClick={() => setLevering(m)}
+                      >
+                        {m}x
+                      </button>
+                    ))}
+                  </div>
+                ) : null}
+
                 <TxStatus state={tx.state} onDismiss={tx.reset} />
               </div>
             </>
@@ -797,6 +831,32 @@ export function ProtocolSection() {
           modal on one, deep-link buttons on the other — is what let the two
           drift apart, so there is deliberately no surface check in front of it. */}
       <ConnectPanel theme={theme} open={wallet.panelOpen} onClose={wallet.closeConnect} />
+
+      {/* Opening levered. Given the same lock and borrow amounts the form holds,
+          so the loan it opens is the one on screen and the leverage is what
+          happens after — not a second, differently-sized loan the visitor never
+          reviewed. Unmounted when closed rather than hidden, so its own tx state
+          does not survive into the next time it opens. */}
+      <LoopSetup
+        open={levering !== undefined}
+        theme={theme}
+        wallet={wallet}
+        coin={coin}
+        cbUnitWeth={cbUnitWeth}
+        lockWei={lockWei}
+        lockLabel={lockLabelOf(lockWei, coin)}
+        targetMultiple={levering ?? 2}
+        onClose={() => setLevering(undefined)}
+        onDone={() => {
+          setLevering(undefined);
+          setLock("");
+          setBorrow("");
+          setBorrowTouched(false);
+          market.refresh();
+          positions.refresh();
+          setTab("positions");
+        }}
+      />
 
       <Modal theme={theme} open={picking} onClose={() => setPicking(false)} title="Choose collateral">
         {/* Every row here is a token `collateralTokens()` returned. The roster in

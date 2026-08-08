@@ -105,11 +105,28 @@ export async function loadMarket(): Promise<Market> {
       .catch(() => "???"),
   ]);
   const cbDecimals = Number(rawCbDecimals);
-  const cbUnitWeth = await publicClient.readContract({
-    ...lending,
-    functionName: "quoteCBInWeth",
-    args: [unit(cbDecimals)],
-  });
+
+  /**
+   * Zero when $CB cannot be priced, rather than an exception that takes the
+   * screen with it.
+   *
+   * This read fails for a reason that has nothing to do with the site being
+   * wrong: a Uniswap V3 pool only records an observation when somebody trades
+   * it, and `TwapOracle.consult` rejects a newest observation older than a
+   * quarter of the window. So a quiet hour in the CB/WETH pool — 3179 seconds
+   * against a 900-second limit, observed on chain — makes `quoteCBInWeth` revert
+   * `DegradedOracle` while every other fact on this page is still true and worth
+   * showing: the coin roster, which of them are enabled, the inventory, the
+   * minimums.
+   *
+   * Zero is already the codebase's answer to "no price": `valueInWeth` and
+   * `borrowForLtv` both return 0 for it, so amounts read as unknown instead of
+   * as wrong. What must not happen is a page that says nothing at all because
+   * one of its numbers is temporarily unavailable.
+   */
+  const cbUnitWeth = await publicClient
+    .readContract({ ...lending, functionName: "quoteCBInWeth", args: [unit(cbDecimals)] })
+    .catch(() => 0n);
 
   const collateral = (
     await Promise.all(
@@ -404,6 +421,19 @@ export function describeError(e: unknown): string | undefined {
         case "InvalidPool":
         case "InvalidToken":
           return "The contract will not price that token.";
+        /* Not a fault in the request, and not something the visitor can fix by
+           changing an amount — so it says what is actually wrong and what ends
+           it. A V3 pool writes an observation only when it trades, and
+           `consult` refuses a newest observation older than a quarter of the
+           TWAP window, so an hour of quiet is enough to stop every borrow on
+           the site while nothing is misconfigured. */
+        case "DegradedOracle": {
+          const age = Number(args[0] ?? 0);
+          const max = Number(args[1] ?? 0);
+          return `The price feed has gone quiet — that pool's last trade was ${Math.round(age / 60)} minutes ago and the contract accepts at most ${Math.round(max / 60)}. It clears itself the moment somebody trades in it.`;
+        }
+        case "StaleOracle":
+          return "That pool does not have enough price history yet for the averaging window the contract uses.";
         default:
           if (name) return `The contract refused this: ${name}.`;
       }

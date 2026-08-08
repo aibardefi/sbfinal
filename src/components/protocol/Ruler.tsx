@@ -26,6 +26,14 @@ import s from "./Ruler.module.css";
  * area and no ARIA role — they are a picture of a number already on screen
  * beside them. `scale={false}` drops the legend for rulers in a list, where the
  * notches repeat on every row and the words would too.
+ *
+ * `max` is how far the knob goes, and it defaults to the cap because that is
+ * right everywhere the cap applies. Manage raises it for Repay and Add, which
+ * the contract allows at any ratio — a loan sitting at 95% has to be grabbable
+ * at 95 before it can be dragged down, and a knob that jumps to 79 the instant
+ * it is touched is a control that moves the loan on its own. It is a ceiling on
+ * the *reach*, never a permission: what a withdrawal may do is still settled by
+ * the simulate, not here.
  */
 export function Ruler({
   ltv,
@@ -33,12 +41,14 @@ export function Ruler({
   interactive = false,
   label,
   scale = true,
+  max = UI_MAX_LTV,
 }: {
   ltv: number;
   onChange?: (next: number) => void;
   interactive?: boolean;
   label?: string;
   scale?: boolean;
+  max?: number;
 }) {
   const track = useRef<HTMLDivElement>(null);
   const tone = riskTone(riskOf(ltv));
@@ -52,9 +62,9 @@ export function Ruler({
       // contract's 80 — see SAFETY_BPS. Dragging past it is not refused with an
       // error, it simply does not go further, which is what a physical stop does
       // and what makes the limit feel like a property of the control.
-      onChange(Math.max(0, Math.min(UI_MAX_LTV, Math.round(raw))));
+      onChange(Math.max(0, Math.min(max, Math.round(raw))));
     },
-    [onChange]
+    [onChange, max]
   );
 
   const onKeyDown = (e: React.KeyboardEvent) => {
@@ -66,11 +76,11 @@ export function Ruler({
       ArrowLeft: ltv - step,
       ArrowDown: ltv - step,
       Home: 0,
-      End: UI_MAX_LTV,
+      End: max,
     };
     if (!(e.key in map)) return;
     e.preventDefault();
-    onChange(Math.max(0, Math.min(UI_MAX_LTV, map[e.key])));
+    onChange(Math.max(0, Math.min(max, map[e.key])));
   };
 
   const pct = rulerPct(ltv);
@@ -89,7 +99,7 @@ export function Ruler({
         tabIndex={interactive ? 0 : undefined}
         aria-label={interactive ? (label ?? "Loan to value") : undefined}
         aria-valuemin={interactive ? 0 : undefined}
-        aria-valuemax={interactive ? Math.round(UI_MAX_LTV) : undefined}
+        aria-valuemax={interactive ? Math.round(max) : undefined}
         aria-valuenow={interactive ? Math.round(ltv) : undefined}
         aria-valuetext={interactive ? `${Math.round(ltv)} percent` : undefined}
         onKeyDown={interactive ? onKeyDown : undefined}

@@ -337,6 +337,9 @@
 /* One row of four, as the design has it. A 2x2 grid reads as two unrelated
    pairs and hides that these are four alternatives for one position. Falls back
    to 2x2 only where four labels genuinely cannot fit. */
+/* One row, whatever the count. It was four, briefly five when Loop lived here,
+   and is four again now that levering is one call from the borrow screen — the
+   clamp below is what makes the number not matter. */
 .seg {
   display: grid;
   grid-template-columns: repeat(4, 1fr);
@@ -348,13 +351,25 @@
 .segBtn {
   font: inherit;
   font-weight: 600;
-  font-size: 0.76rem;
-  padding: 0.42rem 0.3rem;
+  /* Scales with the viewport instead of stepping at a breakpoint, because what
+     has to fit is "Withdraw" across a quarter of the sheet. The narrowest screen
+     the audit covers is 320px, where the strip has about 248px to work with —
+     comfortable at four tabs, and it was this clamp rather than the column count
+     that kept it on one line at five. Left as it is: it costs nothing here and
+     it is what a fifth tab would need again. */
+  font-size: clamp(0.56rem, 2.6vw, 0.76rem);
+  padding: 0.42rem 0.12rem;
   border: 0;
   border-radius: calc(var(--p1-r) - 0.2rem);
   background: transparent;
   color: var(--p1-dim);
   cursor: pointer;
+  /* Grid items default to min-content; without these a long label refuses to
+     shrink and pushes the track wider than its 1fr share. */
+  min-width: 0;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 .segBtn[aria-selected="true"] {
   background: var(--p1-paper);
@@ -365,11 +380,9 @@
   outline-offset: -1px;
 }
 
-@media (max-width: 25rem) {
-  .seg {
-    grid-template-columns: 1fr 1fr;
-  }
-}
+/* The 2-across fallback that used to live here is gone deliberately. With five
+   tabs it made three rows, and the tab strip is the one part of this sheet that
+   has to read as a single control. The clamp on .segBtn does that job now. */
 
 .mfield {
   background: var(--p1-sunk);

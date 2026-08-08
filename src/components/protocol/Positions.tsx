@@ -5,6 +5,8 @@ import { DEPLOYMENT, publicClient } from "@/lib/chain";
 import { lendingAbi } from "@/lib/abi";
 import { UI_MAX_LTV, dropToLiquidation, riskLabel, riskOf, riskTone } from "@/lib/health";
 import {
+  borrowForLtv,
+  collateralForLtv,
   exactAmount,
   formatAmount,
   formatWeth,
@@ -49,7 +51,14 @@ type Action = "repay" | "add" | "withdraw" | "borrow";
 /* The design's order, and it is not alphabetical or arbitrary: the two that can
    only improve a position sit at the ends, and the two the 80% cap applies to
    are in the middle. Repay is last because it is the default and the eye lands
-   on the selected one. */
+   on the selected one.
+
+   There is deliberately no Loop here. Levering happens in one transaction now,
+   through `openPositionLoop` on the lending contract, and that call opens a new
+   position rather than growing an existing one — so the only honest version of a
+   Loop tab on this sheet was the multi-transaction sequence it replaced. To
+   lever an open loan, borrow against it here and open a levered one from the
+   borrow screen. */
 const ACTIONS: { id: Action; label: string; safe: boolean }[] = [
   { id: "add", label: "Add", safe: true },
   { id: "withdraw", label: "Withdraw", safe: false },
@@ -363,6 +372,79 @@ function Manage({
   const busy = state.phase === "signing" || state.phase === "pending";
   const overCap = (action === "withdraw" || action === "borrow") && ltvNext > UI_MAX_LTV;
 
+  // --- the ruler, backwards --------------------------------------------------
+
+  /**
+   * The amount that lands this position on a given ratio — the inverse of the
+   * readout above, so the ruler can be dragged instead of only watched.
+   *
+   * Which side of the ratio moves is the whole of it. Repay and Borrow leave the
+   * collateral where it is and move the debt; Add and Withdraw leave the debt
+   * and move the collateral. Each is then the *difference* from where the
+   * position already is, and the wrong direction is not an error to report — it
+   * is simply zero, because you cannot repay a negative amount. Dragging right
+   * in Repay therefore winds the amount back down to nothing rather than
+   * flipping the action under the visitor's hand.
+   *
+   * All of it is `bigint`. These are `uint256` amounts and a target ratio is a
+   * ratio, not a licence to do the arithmetic in doubles — the same reason
+   * `exactAmount` exists beside `formatAmount`.
+   *
+   * The result is clamped to the same `max` the percentage buttons use, so the
+   * knob stops where the wallet balance or the debt actually stops. That is
+   * honest: the ruler then shows the ratio the transaction would really reach,
+   * not the one that was asked for.
+   */
+  const amountForLtv = (target: number): bigint => {
+    if (!coin || market.cbUnitWeth <= 0n) return 0n;
+    const clamp = (v: bigint) => (v <= 0n ? 0n : max !== undefined && v > max ? max : v);
+
+    if (action === "repay" || action === "borrow") {
+      const targetDebt = borrowForLtv(
+        position.collateralAmount,
+        target,
+        coin,
+        cbDecimals,
+        market.cbUnitWeth
+      );
+      return clamp(action === "borrow" ? targetDebt - position.debtCB : position.debtCB - targetDebt);
+    }
+
+    /* A target of zero would need infinite collateral, and `collateralForLtv`
+       answers 0 for it — correct as a guard, and the opposite of what the far
+       left of an Add ruler means. Dragged all the way down, Add means "as much
+       as I have", which is what the clamp then supplies. */
+    if (target <= 0) return action === "add" ? clamp(max ?? 0n) : 0n;
+
+    const targetColl = collateralForLtv(
+      position.debtCB,
+      target,
+      coin,
+      cbDecimals,
+      market.cbUnitWeth
+    );
+    return clamp(
+      action === "add"
+        ? targetColl - position.collateralAmount
+        : position.collateralAmount - targetColl
+    );
+  };
+
+  /* How far the knob reaches. Repay and Add are allowed at any ratio — that is
+     the rule at the top of this file — so a position already past the cap has to
+     be grabbable where it sits, or touching the slider would itself be a large
+     repayment. Withdraw and Borrow keep the cap: they are the two the limit is
+     for, and a knob that will not go there says so before the contract has to. */
+  const rulerMax =
+    action === "repay" || action === "add" ? Math.max(UI_MAX_LTV, ltvNow) : UI_MAX_LTV;
+
+  /* A loan already over the cap can neither borrow nor withdraw, so on those two
+     tabs every reachable point on the ruler is behind where it already sits and
+     every drag would compute an amount of zero. That is a control that does
+     nothing, which reads as broken rather than as refused — so it goes back to
+     being the picture it is on the rows, and the note underneath says why. */
+  const rulerLocked = (action === "withdraw" || action === "borrow") && ltvNow >= UI_MAX_LTV;
+
   const submit = async () => {
     if (!wallet.walletClient || !wallet.account || !coin || value <= 0n) return;
     const client = wallet.walletClient;
@@ -489,7 +571,17 @@ function Manage({
 
       <div className={s.after}>
         <span className={s.lbl}>After this</span>
-        <Ruler ltv={value > 0n ? ltvNext : ltvNow} />
+        {/* Two ways into the same number: type it above, or drag it here. The
+            field and the ruler are not two states to keep in step — the ruler is
+            drawn from `ltvNext`, which is computed from the amount, so typing
+            moves the knob for free and dragging only ever writes the amount. */}
+        <Ruler
+          ltv={value > 0n ? ltvNext : ltvNow}
+          interactive={!rulerLocked}
+          max={rulerMax}
+          label={`Loan to value after this ${action}`}
+          onChange={(next) => setAmount(exactAmount(amountForLtv(next), decimals))}
+        />
 
         <dl className={s.readout}>
           <div className={s.rd}>
@@ -541,9 +633,14 @@ function Manage({
         </dl>
 
         <p className={s.note} data-tone={closes ? "safe" : overCap ? "danger" : "calm"}>
-          {overCap
-            ? `That would leave the position at ${ltvNext.toFixed(1)}%, over the ${UI_MAX_LTV}% limit. The contract will refuse it.`
-            : explain}
+          {/* "That would leave" is the wrong tense for a loan that is already
+              there and has had nothing typed into it. Same fact, said about the
+              position rather than about a move nobody has made. */}
+          {rulerLocked && value <= 0n
+            ? `This loan is already at ${ltvNow.toFixed(1)}%, past the ${UI_MAX_LTV}% limit, so there is nothing to drag here. Repay or add collateral and it comes back.`
+            : overCap
+              ? `That would leave the position at ${ltvNext.toFixed(1)}%, over the ${UI_MAX_LTV}% limit. The contract will refuse it.`
+              : explain}
         </p>
       </div>
 
