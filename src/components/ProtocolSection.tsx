@@ -735,15 +735,15 @@ export function ProtocolSection() {
                 {LIVE && lockWei > 0n && coin ? (
                   <div className={s.levRow}>
                     <span className={s.levLbl}>or open levered</span>
-                    {LEVERAGE_STEPS.map((m) => (
+                    {LEVERAGE_STEPS.map((step) => (
                       <button
-                        key={m}
+                        key={step.multiple}
                         type="button"
                         className={s.lev}
                         disabled={!ready}
-                        onClick={() => setLevering(m)}
+                        onClick={() => setLevering(step.multiple)}
                       >
-                        {m}x
+                        {step.multiple}x
                       </button>
                     ))}
                   </div>

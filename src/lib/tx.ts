@@ -42,17 +42,7 @@ export type TxState = {
 
 export type Step = {
   label: string;
-  /**
-   * Returns the hash it sent, or `undefined` for "there turned out to be
-   * nothing to do here".
-   *
-   * The loop needs that second answer. Its rounds are planned before any of them
-   * runs, but each one sizes itself from the position as it stands when its turn
-   * comes — so a loop that reaches its target ratio early has rounds left in the
-   * list with nothing to borrow. Skipping them quietly is right; throwing would
-   * paint an error over a sequence that did exactly what it was asked.
-   */
-  run: () => Promise<Hash | undefined>;
+  run: () => Promise<Hash>;
 };
 
 const IDLE: TxState = { phase: "idle", step: 0, total: 0 };
@@ -66,7 +56,7 @@ export function useTx() {
     for (let i = 0; i < steps.length; i++) {
       const { label, run } = steps[i];
       setState({ phase: "signing", label, step: i + 1, total: steps.length });
-      let hash: Hash | undefined;
+      let hash: Hash;
       try {
         hash = await run();
       } catch (e) {
@@ -76,9 +66,6 @@ export function useTx() {
         setState(error ? { phase: "error", label, error, step: i + 1, total: steps.length } : IDLE);
         return false;
       }
-
-      // Nothing was sent, so there is no receipt to wait for and nothing to show.
-      if (!hash) continue;
 
       setState({ phase: "pending", label, hash, step: i + 1, total: steps.length });
       try {
@@ -125,26 +112,23 @@ export function useTx() {
  * need to be trusted with indefinitely — on a page whose whole argument is that
  * it does not ask for more than it needs, that trade is the wrong way round.
  *
- * `spender` defaults to the lending contract, which is every caller but one. The
- * loop also has to let the *router* pull CB, and it approves the whole run's
- * planned total up front rather than once per round — thirty signatures being
- * the thing that makes that sequence unfinishable. That is still a bounded
- * number arrived at from a plan, not `type(uint256).max`, so the rule above
- * survives: it asks for what the run will spend and not a penny more.
+ * The spender is always the lending contract. It briefly took a parameter, for a
+ * client-side loop that had to let the Uniswap router pull $CB too; the loop now
+ * lives inside `CBLending` and does its own approving, so nothing here needs to
+ * grant an allowance to anything else.
  */
 export async function approvalStep(
   wallet: WalletClient,
   account: Address,
   token: Address,
   symbol: string,
-  amount: bigint,
-  spender: Address = DEPLOYMENT.lending
+  amount: bigint
 ): Promise<Step[]> {
   const allowance = await publicClient.readContract({
     address: token,
     abi: erc20Abi,
     functionName: "allowance",
-    args: [account, spender],
+    args: [account, DEPLOYMENT.lending],
   });
   if (allowance >= amount) return [];
 
@@ -157,7 +141,7 @@ export async function approvalStep(
           address: token,
           abi: erc20Abi,
           functionName: "approve",
-          args: [spender, amount],
+          args: [DEPLOYMENT.lending, amount],
         });
         return wallet.writeContract(request);
       },

@@ -430,20 +430,32 @@ function Manage({
     );
   };
 
-  /* How far the knob reaches. Repay and Add are allowed at any ratio — that is
-     the rule at the top of this file — so a position already past the cap has to
-     be grabbable where it sits, or touching the slider would itself be a large
-     repayment. Withdraw and Borrow keep the cap: they are the two the limit is
-     for, and a knob that will not go there says so before the contract has to. */
-  const rulerMax =
-    action === "repay" || action === "add" ? Math.max(UI_MAX_LTV, ltvNow) : UI_MAX_LTV;
+  /**
+   * The band of ratios this action can actually reach.
+   *
+   * Each of the four moves the ratio one way only: repaying and adding
+   * collateral drive it down from where the loan sits, borrowing and withdrawing
+   * drive it up. A ruler spanning the whole scale therefore spends most of
+   * itself on the side the action cannot express, computing zero — measured on a
+   * live loan at 21%, three-quarters of the Repay slider did nothing at all.
+   *
+   * Bounding it to the reachable side is what makes both ends meaningful: the
+   * loan's own ratio is the do-nothing end, and the far end is the most the
+   * action can do. Dragging past either pins there rather than falling to zero.
+   *
+   * Repay and Add run down to 0 because the contract allows them at any ratio —
+   * the rule at the top of this file. Borrow and Withdraw stop at the cap,
+   * because that is the limit they are subject to.
+   */
+  const rulerMin = action === "repay" || action === "add" ? 0 : Math.min(ltvNow, UI_MAX_LTV);
+  const rulerMax = action === "repay" || action === "add" ? ltvNow : UI_MAX_LTV;
 
-  /* A loan already over the cap can neither borrow nor withdraw, so on those two
-     tabs every reachable point on the ruler is behind where it already sits and
-     every drag would compute an amount of zero. That is a control that does
-     nothing, which reads as broken rather than as refused — so it goes back to
-     being the picture it is on the rows, and the note underneath says why. */
-  const rulerLocked = (action === "withdraw" || action === "borrow") && ltvNow >= UI_MAX_LTV;
+  /* Nothing to drag when the band has no width: a loan already at or over the
+     cap can neither borrow nor withdraw, and one that cannot be priced has no
+     ratio to move. A control that computes zero everywhere reads as broken
+     rather than as refused, so it goes back to being the picture it is on the
+     rows and the note underneath says why. */
+  const rulerLocked = rulerMax - rulerMin < 0.5;
 
   const submit = async () => {
     if (!wallet.walletClient || !wallet.account || !coin || value <= 0n) return;
@@ -578,6 +590,7 @@ function Manage({
         <Ruler
           ltv={value > 0n ? ltvNext : ltvNow}
           interactive={!rulerLocked}
+          min={rulerMin}
           max={rulerMax}
           label={`Loan to value after this ${action}`}
           onChange={(next) => setAmount(exactAmount(amountForLtv(next), decimals))}
@@ -637,7 +650,9 @@ function Manage({
               there and has had nothing typed into it. Same fact, said about the
               position rather than about a move nobody has made. */}
           {rulerLocked && value <= 0n
-            ? `This loan is already at ${ltvNow.toFixed(1)}%, past the ${UI_MAX_LTV}% limit, so there is nothing to drag here. Repay or add collateral and it comes back.`
+            ? ltvNow <= 0
+              ? `${BORROWED} cannot be priced right now, so there is no ratio to drag. Type an amount instead — the contract checks it either way.`
+              : `This loan is already at ${ltvNow.toFixed(1)}%, past the ${UI_MAX_LTV}% limit, so there is nothing to drag here. Repay or add collateral and it comes back.`
             : overCap
               ? `That would leave the position at ${ltvNext.toFixed(1)}%, over the ${UI_MAX_LTV}% limit. The contract will refuse it.`
               : explain}

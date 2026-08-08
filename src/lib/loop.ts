@@ -31,19 +31,6 @@ import { type CollateralToken } from "./protocol";
 import { approvalStep, type Step } from "./tx";
 
 /**
- * The most rounds any control here offers.
- *
- * Written once because it is not only a slider bound: it is also the ceiling on
- * `roundsForMultiple`'s search.
- *
- * The leverage it buys over ten is small and shrinking — the series converges on
- * `1 / (1 - ltv x keep)`, about 4.5x at 79% and a 1.99% round trip, and ten
- * rounds already reach 4.17x. What the last ten rounds mostly add is fees. The
- * cap exists so the dial has an end, not because the end is a good place to be.
- */
-export const MAX_ROUNDS = 20;
-
-/**
  * How much to add to the estimate before sending `openPositionLoop`.
  *
  * `eth_estimateGas` measures the call against the state of one block; this call
@@ -107,28 +94,6 @@ export function supportsOpenLoop(): Promise<boolean> {
     }
   })();
   return openLoopSupport;
-}
-
-/**
- * The fewest rounds that reach a given leverage, or the ceiling if none do.
- *
- * Backs the "3x" buttons. Leverage from looping is a converging series — at 79%
- * and a 1.99% round trip it tops out a little over 4.5x however many rounds are
- * added — so a button asking for more than the series can reach gets the ceiling
- * and the modal shows what that actually comes to. Better than offering a 6x
- * that silently behaves as 4.5x.
- */
-export function roundsForMultiple(
-  multiple: number,
-  targetLtv: number,
-  feeBps: number,
-  maxRounds = MAX_ROUNDS
-): number {
-  for (let r = 1; r <= maxRounds; r++) {
-    if (projectOpenLoop({ collateralWeth: 1, loops: r, targetLtv, feeBps, liqLtv: 90 })
-      .collateralMultiple >= multiple) return r;
-  }
-  return maxRounds;
 }
 
 export type OpenLoopProjection = {

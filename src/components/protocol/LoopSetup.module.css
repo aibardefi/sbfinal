@@ -9,41 +9,97 @@
   color: var(--p1-dim);
 }
 
-/* Rounds. A range rather than a number field: the thing being chosen is "how far
-   along this scale", and every value on it is one tap away. */
-.dial {
+/* Three settings, equal weight. A slider was the wrong instrument here: what is
+   being chosen is one of three named outcomes, not a position on a continuum,
+   and every value in between cost a round without reaching the next multiple. */
+.choice {
   display: grid;
-  grid-template-columns: auto 1fr auto;
-  align-items: center;
-  gap: 0.6rem;
-  background: var(--p1-sunk);
+  grid-template-columns: repeat(3, 1fr);
+  gap: 0.4rem;
+}
+.opt {
+  font: inherit;
+  display: grid;
+  gap: 0.1rem;
+  justify-items: center;
+  padding: 0.6rem 0.3rem;
+  border: 2px solid color-mix(in srgb, var(--p1-ink) 14%, transparent);
   border-radius: var(--p1-r);
-  padding: 0.6rem 0.8rem;
-}
-.dialLbl {
-  font-size: 0.72rem;
-  font-weight: 600;
-  letter-spacing: 0.04em;
-  text-transform: uppercase;
-  color: var(--p1-dim);
-}
-.dialVal {
-  font-size: 1.3rem;
-  font-weight: 700;
-  font-variant-numeric: tabular-nums;
+  background: transparent;
   color: var(--p1-ink);
-  min-width: 1.4em;
-  text-align: right;
-}
-.range {
-  width: 100%;
-  accent-color: var(--p1-accent);
   cursor: pointer;
   min-width: 0;
 }
-.range:disabled {
+.opt b {
+  font-size: 1.15rem;
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
+  line-height: 1.1;
+}
+.opt small {
+  font-size: 0.66rem;
+  color: var(--p1-dim);
+  white-space: nowrap;
+}
+.opt:hover:not(:disabled) {
+  border-color: color-mix(in srgb, var(--p1-accent) 55%, transparent);
+}
+/* The chosen one carries the accent, so which is selected survives a glance. */
+.opt[aria-pressed="true"] {
+  border-color: var(--p1-accent);
+  background: color-mix(in srgb, var(--p1-accent) 12%, transparent);
+}
+.opt[aria-pressed="true"] small {
+  color: var(--p1-ink);
+}
+.opt:focus-visible {
+  outline: 2px solid var(--p1-accent);
+  outline-offset: 2px;
+}
+.opt:disabled {
+  opacity: 0.45;
   cursor: default;
-  opacity: 0.5;
+}
+
+/* The way out to the long version. Quiet and small on purpose — it is an offer,
+   not a warning, and the warnings it leads to are the reason it exists. */
+.how {
+  font: inherit;
+  font-size: 0.76rem;
+  border: 0;
+  background: none;
+  padding: 0;
+  color: var(--p1-dim);
+  text-decoration: underline;
+  text-underline-offset: 3px;
+  cursor: pointer;
+  justify-self: start;
+}
+.how:hover {
+  color: var(--p1-ink);
+}
+.how:focus-visible {
+  outline: 2px solid var(--p1-accent);
+  outline-offset: 2px;
+  border-radius: 3px;
+}
+
+/* The long version. Ordinary prose, because that is what it is. */
+.prose {
+  display: grid;
+  gap: 0.7rem;
+  font-size: 0.82rem;
+  line-height: 1.5;
+  color: var(--p1-ink);
+}
+.prose p {
+  margin: 0;
+}
+.prose b {
+  font-weight: 700;
+}
+.caveat {
+  color: var(--p1-dim);
 }
 
 .readout {

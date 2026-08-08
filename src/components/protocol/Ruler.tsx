@@ -27,13 +27,17 @@ import s from "./Ruler.module.css";
  * beside them. `scale={false}` drops the legend for rulers in a list, where the
  * notches repeat on every row and the words would too.
  *
- * `max` is how far the knob goes, and it defaults to the cap because that is
- * right everywhere the cap applies. Manage raises it for Repay and Add, which
- * the contract allows at any ratio — a loan sitting at 95% has to be grabbable
- * at 95 before it can be dragged down, and a knob that jumps to 79 the instant
- * it is touched is a control that moves the loan on its own. It is a ceiling on
- * the *reach*, never a permission: what a withdrawal may do is still settled by
- * the simulate, not here.
+ * `min` and `max` are how far the knob goes, and together they are what stops a
+ * slider having dead travel. Each action on the Manage sheet can only push the
+ * ratio one way — repaying and adding collateral drive it down, borrowing and
+ * withdrawing drive it up — so a control spanning the full 0–80 leaves most of
+ * itself computing an amount of zero. A loan at 21% offered a Repay ruler across
+ * the whole scale had three-quarters of its travel doing nothing. Bounding the
+ * span to the reachable side means every point on it is a real amount and each
+ * end is the extreme: nothing at one, the most the action can do at the other.
+ *
+ * They are limits on the *reach*, never permissions. What a withdrawal may
+ * actually do is still settled by the simulate.
  */
 export function Ruler({
   ltv,
@@ -41,6 +45,7 @@ export function Ruler({
   interactive = false,
   label,
   scale = true,
+  min = 0,
   max = UI_MAX_LTV,
 }: {
   ltv: number;
@@ -48,6 +53,7 @@ export function Ruler({
   interactive?: boolean;
   label?: string;
   scale?: boolean;
+  min?: number;
   max?: number;
 }) {
   const track = useRef<HTMLDivElement>(null);
@@ -58,13 +64,15 @@ export function Ruler({
       const r = track.current?.getBoundingClientRect();
       if (!r || !onChange) return;
       const raw = ((clientX - r.left) / r.width) * 100;
-      // Hard stop at the UI's own maximum, which sits a hair under the
-      // contract's 80 — see SAFETY_BPS. Dragging past it is not refused with an
-      // error, it simply does not go further, which is what a physical stop does
-      // and what makes the limit feel like a property of the control.
-      onChange(Math.max(0, Math.min(max, Math.round(raw))));
+      /* Read against the full 0–100 drawing, then pinned to the reachable band.
+         The track is NOT rescaled to [min, max]: every ruler on this screen is
+         drawn on one scale so the 80 and 90 marks sit in the same place on all
+         of them, and stretching this one would move them. Dragging past either
+         end therefore pins to that end — which is what makes reaching the limit
+         hand back the largest amount the action can do, instead of nothing. */
+      onChange(Math.max(min, Math.min(max, Math.round(raw))));
     },
-    [onChange, max]
+    [onChange, min, max]
   );
 
   const onKeyDown = (e: React.KeyboardEvent) => {
@@ -75,12 +83,12 @@ export function Ruler({
       ArrowUp: ltv + step,
       ArrowLeft: ltv - step,
       ArrowDown: ltv - step,
-      Home: 0,
+      Home: min,
       End: max,
     };
     if (!(e.key in map)) return;
     e.preventDefault();
-    onChange(Math.max(0, Math.min(max, map[e.key])));
+    onChange(Math.max(min, Math.min(max, map[e.key])));
   };
 
   const pct = rulerPct(ltv);
@@ -98,7 +106,7 @@ export function Ruler({
         role={interactive ? "slider" : undefined}
         tabIndex={interactive ? 0 : undefined}
         aria-label={interactive ? (label ?? "Loan to value") : undefined}
-        aria-valuemin={interactive ? 0 : undefined}
+        aria-valuemin={interactive ? Math.round(min) : undefined}
         aria-valuemax={interactive ? Math.round(max) : undefined}
         aria-valuenow={interactive ? Math.round(ltv) : undefined}
         aria-valuetext={interactive ? `${Math.round(ltv)} percent` : undefined}
