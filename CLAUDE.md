@@ -154,6 +154,31 @@ its low digits, which is why `exactAmount` exists beside `formatAmount` and why
 revert reaches the visitor as a sentence instead of a paid-for failure; do not
 replace that with a client-side guess at the limit.
 
+**A price that "comes back when someone trades" may be unreachable by trading.**
+The borrow screen said $CB could not be priced and to wait for the pool to
+trade; trading it repeatedly did not clear it. `twapWindow` on prod is **600**,
+not the 3600 `initialize` sets, and `TwapOracle` rejects a newest observation
+older than `window / 4` — so a trade buys **150 seconds** of pricing and no hand
+can keep a website inside that. Two things make it worse: a V3 pool writes an
+observation only when a swap *changes the current tick*, so small round trips
+record nothing at all, and it writes at most one per block. Read the pool before
+believing any of it — `slot0()` gives the index and cardinality, `observations(i)`
+gives timestamps, and the gaps between them are the answer. Here cardinality was
+1024 and history spanned five days, so nothing was starved; the window was simply
+set too low for the tolerance it implies. `setTwapWindow` is MANAGER_ROLE, and
+its own natspec is the rule: grow cardinality first, raise the window second.
+
+**Quote a swap by simulating the swap.** `closeUsingCollateral` returns the
+collateral the owner keeps, so `eth_call` runs the real exact-output trade
+against real pool state and hands back the executable number, impact included,
+then discards it — and reverts `InsufficientCollateralToClose(cbShortfall)` with
+the exact top-up when the collateral cannot cover the debt. One simulation is
+both the preview and the error. Do not price it from the TWAP, which answers what
+the pool averaged rather than what this trade costs, and do not reach for the
+constant-product estimator in this repo: it models a V2 curve the prod pools are
+not. This is also the only exit that reads no oracle, so it keeps working in
+exactly the conditions described above, where borrowing and withdrawing fail.
+
 **Live and usable are different claims.** Read at block 28579361: `paused` false,
 MAX_LTV 8000, LIQ 9000, one collateral token, and `availableCB` about 500,000,000
 CB — funded, where it used to be zero. But `quoteCBInWeth` still reverts

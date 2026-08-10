@@ -340,9 +340,15 @@
 /* One row, whatever the count. It was four, briefly five when Loop lived here,
    and is four again now that levering is one call from the borrow screen — the
    clamp below is what makes the number not matter. */
+/* Columns from the count rather than a number written here, which is what the
+   paragraph above claims and `repeat(4, 1fr)` quietly did not: adding Close made
+   a fifth tab spill onto a second row. `grid-auto-columns` with a `minmax(0, …)`
+   share is the version where the number genuinely does not matter — the clamp on
+   .segBtn does the rest. */
 .seg {
   display: grid;
-  grid-template-columns: repeat(4, 1fr);
+  grid-auto-flow: column;
+  grid-auto-columns: minmax(0, 1fr);
   gap: 0.15rem;
   background: var(--p1-sunk);
   border-radius: var(--p1-r);
@@ -460,6 +466,34 @@
 .pct:focus-visible {
   outline: 2px solid var(--p1-accent);
   outline-offset: 1px;
+}
+
+/* The quoted figure on the Close tab, where every other tab has an input.
+   Deliberately the same size and weight as `.mamount`: it sits in the same sunk
+   field and answers the same question, so it should not read as a smaller class
+   of number just because it was computed rather than typed. */
+.qbig {
+  font-variant-numeric: tabular-nums;
+  font-weight: 600;
+  font-size: 1.35rem;
+  letter-spacing: -0.02em;
+  overflow-wrap: anywhere;
+}
+
+/* The tolerance picker. Same row shape as `.under`, since it is the same kind of
+   thing: a label with a strip of small choices pushed to the far end. */
+.tolRow {
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
+  min-width: 0;
+}
+/* The chosen one, marked the way `.segBtn` marks its selection — these are a set
+   of alternatives and one of them is always on, so hover alone cannot say which. */
+.pct[data-on] {
+  background: var(--p1-sunk);
+  color: var(--p1-ink);
+  font-weight: 700;
 }
 
 .after {

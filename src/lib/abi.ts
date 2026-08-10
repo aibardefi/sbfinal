@@ -180,6 +180,48 @@ export const lendingAbi = [
     ],
     outputs: [],
   },
+  /**
+   * Close a position by selling its own collateral for exactly the $CB it owes.
+   *
+   * The exit for a levered loan. Someone who looped one coin into five times the
+   * exposure owes $CB they have never held, and until this existed their only
+   * ways out were to buy the debt on the market or let a liquidator take the
+   * collateral *and* the ~10% above the debt. This sells only as much collateral
+   * as the debt costs — an exact-*output* swap, so the router spends what the
+   * trade actually costs and no more — and every remaining token comes back.
+   *
+   * Two properties matter to the screen calling it.
+   *
+   * It **reads no oracle**. Debt and collateral come from storage and the price
+   * bound comes from the caller, which makes it a third oracle-free exit beside
+   * `repay` and `addCollateral`. When a pool goes quiet and `quoteCBInWeth`
+   * starts reverting `DegradedOracle` — an hour of no trades is enough, and it
+   * has happened on this deployment — `withdrawCollateral` and `liquidate` fail
+   * closed while this still works.
+   *
+   * And it is **quotable by simulation**. `outputs` is not decoration: an
+   * `eth_call` runs the real swap against real pool state and hands back the
+   * collateral the owner would keep, then throws the state away. That is the
+   * executable price with impact included, which a TWAP cannot tell you and
+   * which is the number the visitor is actually deciding on. The same call
+   * answers the failure case, reverting `InsufficientCollateralToClose` with the
+   * exact $CB top-up needed. `useCloseQuote` in protocol.ts is that call.
+   *
+   * `minCollateralToReceive` is a floor on what survives, not a Uniswap-shaped
+   * cap on what is spent — the contract does the subtraction. Zero is legal and
+   * is what the quote passes to learn the unconstrained outcome; what the
+   * visitor signs is that quote less a tolerance they can see.
+   */
+  {
+    type: "function",
+    name: "closeUsingCollateral",
+    stateMutability: "nonpayable",
+    inputs: [
+      { name: "positionId", type: "uint256" },
+      { name: "minCollateralToReceive", type: "uint256" },
+    ],
+    outputs: [{ name: "collateralReturned", type: "uint256" }],
+  },
 
   // --- errors, so a revert can be read ------------------------------------
   { type: "error", name: "ZeroAddress", inputs: [] },
@@ -203,6 +245,18 @@ export const lendingAbi = [
       { name: "available", type: "uint256" },
     ],
   },
+  /**
+   * `closeUsingCollateral` could not raise the debt from the collateral, and
+   * says how much $CB short it came.
+   *
+   * The number is measured, not estimated. There is no oracle in that function
+   * to estimate from, and a TWAP figure would be the wrong one anyway — so the
+   * failure path really sells the collateral, reads what it fetched, and then
+   * reverts, which discards the sale along with everything else. What arrives
+   * here is therefore exact for that block, price impact included, and is
+   * directly actionable: top up by this much and `repay` closes the position.
+   */
+  { type: "error", name: "InsufficientCollateralToClose", inputs: [{ name: "cbShortfall", type: "uint256" }] },
   { type: "error", name: "WindowOutOfBounds", inputs: [] },
   { type: "error", name: "SlippageOutOfBounds", inputs: [] },
   { type: "error", name: "EnforcedPause", inputs: [] },

@@ -44,17 +44,25 @@ export const robinhoodChain = defineChain({
  *
  * Verified against the chain when it was wired in: MAX_LTV_BPS 8000,
  * LIQ_THRESHOLD_BPS 9000, not paused, twapWindow 3600s (the previous deployment
- * used 60), maxSlippageBps 200. `collateralTokens()` returns one token, CASHCAT,
- * enabled with a 1 CASHCAT minimum. The lent token answers `symbol()` with `CB`
- * and `name()` with "CB" — not "cyka blyat", which was the old one — against a
+ * used 60), maxSlippageBps 200. The lent token answers `symbol()` with `CB` and
+ * `name()` with "CB" — not "cyka blyat", which was the old one — against a
  * supply of exactly 1,000,000,000, the figure in CLAUDE.md's settled facts.
  *
- * Two things are true of it that the site cannot fix and must not paper over:
- * `availableCB()` is zero, so there is nothing to lend until $CB is transferred
- * in; and the new CB pool has an observation cardinality of 1, so a 3600s TWAP
- * has no history to read and `quoteCBInWeth` reverts. Both are admin actions on
- * the deployment (`increaseObservationCardinalityNext` on the pool), not changes
- * to this repo.
+ * Re-read at block 32966300, because two of the things recorded here had since
+ * stopped being true and a manifest that disagrees with its contract is the one
+ * failure this file exists to prevent. `collateralTokens()` now returns six —
+ * CASHCAT, TENDIES, PONS, PIPEDOG, FRONG, YOLO — where it returned only CASHCAT;
+ * `availableCB()` is about 491,000,000 CB where it was zero; and every one of
+ * the seven prices, `quoteCBInWeth` included, answers rather than reverting.
+ *
+ * That last one is worth stating precisely, because it is a live condition and
+ * not a fixed property. The CB/WETH pool records an observation only when
+ * somebody trades it, and `consult` rejects a newest observation older than a
+ * quarter of the window — 150s against the 3600s configured here. So the prices
+ * on this page go unavailable after a couple of quiet minutes and come back the
+ * moment anyone trades, which is what `DegradedOracle(3709, 150)` meant when
+ * this file previously read it as a dead pool. Nothing in the site fixes it, and
+ * `closeUsingCollateral` is the one exit that does not care either way.
  *
  * `deployBlock` is deliberately absent rather than carried over. The manifest did
  * not supply one, and the old value belonged to the old contract — a stale block
@@ -71,8 +79,18 @@ export const DEPLOYMENT = {
   router: "0xCaf681a66D020601342297493863E78C959E5cb2" as Address,
 } as const;
 
-/** Reference only. Never call this — see the note at the top of the file. */
-export const IMPLEMENTATION = "0x914c1a842C7433Fe93083104C2D67fd05389dae4" as Address;
+/**
+ * Reference only. Never call this — see the note at the top of the file.
+ *
+ * Read back off the proxy's EIP-1967 slot rather than copied from a deploy log,
+ * which is the only way this value is worth having: the previous one here
+ * (`0x914c1a84…`) had been left behind by an upgrade and pointed at a contract
+ * that no longer backs anything. This one carries `closeUsingCollateral` —
+ * checked by looking for its selector `f648f20e` in the deployed bytecode, since
+ * a proxy will happily accept a call to a function its implementation does not
+ * have and revert with nothing to read.
+ */
+export const IMPLEMENTATION = "0x150146df970ac98BC7Ce573EF47bB07C07F3F6AA" as Address;
 
 export const publicClient = createPublicClient({
   chain: robinhoodChain,

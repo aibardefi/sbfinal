@@ -380,6 +380,155 @@ export function usePositions(account?: Address): Loaded<Position[]> {
 }
 
 // ---------------------------------------------------------------------------
+// Closing with the position's own collateral
+// ---------------------------------------------------------------------------
+
+/**
+ * What `closeUsingCollateral` would do right now, in one of three answers.
+ *
+ * `ok` carries the collateral the owner keeps. `short` carries the $CB the sale
+ * falls short by — enough to act on, since topping up by exactly that much makes
+ * a plain `repay` close the loan. `error` is anything else, already in words.
+ */
+export type CloseQuote =
+  | { kind: "ok"; returned: bigint }
+  | { kind: "short"; shortfall: bigint }
+  | { kind: "error"; message: string };
+
+/**
+ * Price the close by simulating the close.
+ *
+ * No TWAP and no reserve arithmetic. `eth_call` runs the real exact-output swap
+ * against real pool state and returns the function's own return value, then
+ * discards everything — so this is the executable price with impact included,
+ * for this block, through the router the transaction will actually use. A TWAP
+ * would answer what the pool averaged over the last hour, which is not what the
+ * visitor is about to get, and the constant-product estimator this repo uses
+ * elsewhere models a V2 curve the prod pools are not.
+ *
+ * The failing case is the same call. When the collateral cannot cover the debt
+ * the contract measures the shortfall for real and reverts with it, so one
+ * simulation produces either the preview or the exact top-up — and the visitor
+ * has spent no gas learning which.
+ *
+ * `0n` is passed deliberately as the floor: this is asking what happens with no
+ * constraint at all. The floor the visitor actually signs is derived from the
+ * answer, in `CloseUsingCollateral`.
+ */
+export async function quoteClose(positionId: bigint, account: Address): Promise<CloseQuote> {
+  try {
+    const { result } = await publicClient.simulateContract({
+      account,
+      ...lending,
+      functionName: "closeUsingCollateral",
+      args: [positionId, 0n],
+    });
+    return { kind: "ok", returned: result };
+  } catch (e) {
+    const shortfall = closeShortfall(e);
+    if (shortfall !== undefined) return { kind: "short", shortfall };
+    return { kind: "error", message: describeError(e) ?? "The quote could not be read." };
+  }
+}
+
+/** The `cbShortfall` out of an `InsufficientCollateralToClose` revert, if that is what this is. */
+function closeShortfall(e: unknown): bigint | undefined {
+  if (!(e instanceof BaseError)) return undefined;
+  const revert = e.walk((err) => err instanceof ContractFunctionRevertedError);
+  if (!(revert instanceof ContractFunctionRevertedError)) return undefined;
+  if (revert.data?.errorName !== "InsufficientCollateralToClose") return undefined;
+  const [bps] = (revert.data.args ?? []) as readonly unknown[];
+  return typeof bps === "bigint" ? bps : 0n;
+}
+
+/**
+ * The live quote, refreshed while the panel showing it is open.
+ *
+ * Polled rather than read once, on the same 30-second beat as the market: the
+ * number is a swap against a pool anyone can trade, so a quote left on screen
+ * for a few minutes is a number that has quietly stopped being true — and it is
+ * the number the floor is derived from.
+ *
+ * `hold` stops the poll. While a close is in the wallet or in a block, re-asking
+ * is at best noise and at worst a quote against a position that no longer
+ * exists, which would replace a working preview with "that position is already
+ * closed" as the transaction succeeds.
+ */
+export function useCloseQuote(
+  positionId?: bigint,
+  account?: Address,
+  hold = false
+): { quote?: CloseQuote; loading: boolean; refresh: () => void } {
+  const [entry, setEntry] = useState<Stamped<CloseQuote>>();
+  const [tick, setTick] = useState(0);
+  const id = positionId?.toString();
+  const key = id && account ? `${id}:${account}:${tick}` : undefined;
+
+  useEffect(() => {
+    if (!key || positionId === undefined || !account) return;
+    let live = true;
+    quoteClose(positionId, account).then((data) => live && setEntry({ key, data }));
+    return () => {
+      live = false;
+    };
+  }, [key, positionId, account]);
+
+  useEffect(() => {
+    if (hold || !key) return;
+    const t = window.setInterval(() => {
+      if (!document.hidden) setTick((n) => n + 1);
+    }, 30_000);
+    return () => window.clearInterval(t);
+  }, [hold, key]);
+
+  /* Matched on the position and the account but not the tick, so a refresh
+     leaves the previous answer on screen instead of blanking the preview every
+     half minute. Stamped on both because a quote belongs to one loan and one
+     owner — `simulateContract` runs as `account`, and the contract's owner check
+     means somebody else's quote is not merely stale, it is a revert. */
+  const mine = entry && id && account && entry.key.startsWith(`${id}:${account}:`) ? entry : undefined;
+
+  return {
+    quote: mine?.data,
+    loading: !!key && !mine,
+    refresh: useCallback(() => setTick((n) => n + 1), []),
+  };
+}
+
+/**
+ * A failed close, said properly.
+ *
+ * Sits beside `describeError` rather than inside it because both sentences it
+ * adds need figures that a generic error formatter has no way to know: the $CB
+ * decimals, which are read off the chain rather than assumed, and the name of
+ * the coin this particular loan is locked against.
+ */
+export function describeCloseError(
+  e: unknown,
+  cbDecimals: number,
+  cbSymbol: string,
+  collSymbol: string
+): string | undefined {
+  const shortfall = closeShortfall(e);
+  if (shortfall !== undefined)
+    return `Selling this loan's ${collSymbol} does not raise enough ${cbSymbol} to clear the debt — it comes up ${formatAmount(shortfall, cbDecimals)} ${cbSymbol} short. Add that much to your wallet and use Repay, or add collateral and try again.`;
+
+  /* SwapRouter02's own revert, and it reaches here for exactly one reason: the
+     swap would have spent more collateral than the floor allows. The contract
+     catches the router's failure, re-measures, finds the sale *would* have
+     covered the debt, and bubbles this original error rather than reporting a
+     shortfall that is not there — so this is the price having moved, not the
+     position being short. */
+  if (e instanceof BaseError) {
+    const revert = e.walk((err) => err instanceof ContractFunctionRevertedError);
+    if (revert instanceof ContractFunctionRevertedError && revert.reason === "Too much requested")
+      return "The pool moved while this was on its way, and closing now would leave you less collateral than you set as your floor — so nothing happened. Re-quote, or allow a wider tolerance.";
+  }
+
+  return describeError(e);
+}
+
+// ---------------------------------------------------------------------------
 // Reverts, as sentences
 // ---------------------------------------------------------------------------
 
@@ -434,6 +583,13 @@ export function describeError(e: unknown): string | undefined {
         }
         case "StaleOracle":
           return "That pool does not have enough price history yet for the averaging window the contract uses.";
+        /* The numbered version of this lives in `describeCloseError`, which
+           knows the $CB decimals and can therefore say how much short. This is
+           the fallback for any path that reaches the generic formatter — worth
+           carrying, because "the contract refused this: InsufficientCollateral-
+           ToClose" is not a sentence. */
+        case "InsufficientCollateralToClose":
+          return "This loan's collateral will not raise enough $CB to clear its debt, so it cannot be closed this way.";
         default:
           if (name) return `The contract refused this: ${name}.`;
       }

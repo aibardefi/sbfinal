@@ -7,11 +7,13 @@ import { UI_MAX_LTV, dropToLiquidation, riskLabel, riskOf, riskTone } from "@/li
 import {
   borrowForLtv,
   collateralForLtv,
+  describeCloseError,
   exactAmount,
   formatAmount,
   formatWeth,
   ltvPercentFor,
   parseAmount,
+  useCloseQuote,
   useTokenBalance,
   valueInWeth,
   type Market,
@@ -46,7 +48,7 @@ import s from "./Positions.module.css";
  * vanishes and the borrower finds out by noticing it is gone.
  */
 
-type Action = "repay" | "add" | "withdraw" | "borrow";
+type Action = "repay" | "add" | "withdraw" | "borrow" | "close";
 
 /* The design's order, and it is not alphabetical or arbitrary: the two that can
    only improve a position sit at the ends, and the two the 80% cap applies to
@@ -58,12 +60,19 @@ type Action = "repay" | "add" | "withdraw" | "borrow";
    position rather than growing an existing one — so the only honest version of a
    Loop tab on this sheet was the multi-transaction sequence it replaced. To
    lever an open loan, borrow against it here and open a levered one from the
-   borrow screen. */
+   borrow screen.
+
+   Close is last because it is the end of the loan rather than a change to it,
+   and it is the only tab that takes no amount — it is all-or-nothing by
+   construction. It is the exit for a levered position specifically: somebody who
+   looped one coin into several times the exposure owes $CB they have never held,
+   and every other tab here assumes they can bring some. */
 const ACTIONS: { id: Action; label: string; safe: boolean }[] = [
   { id: "add", label: "Add", safe: true },
   { id: "withdraw", label: "Withdraw", safe: false },
   { id: "borrow", label: "Borrow", safe: false },
   { id: "repay", label: "Repay", safe: true },
+  { id: "close", label: "Close", safe: true },
 ];
 
 export function Positions({
@@ -540,6 +549,21 @@ function Manage({
         ))}
       </div>
 
+      {/* Close takes no amount, has no ratio to drag and needs no allowance, so
+          it replaces the whole amount-and-ruler body rather than trying to wear
+          it. It carries its own transaction state for the same reason — the
+          panel below is the only thing that knows how to describe its failures,
+          which come with a $CB figure in them. */}
+      {action === "close" ? (
+        <CloseUsingCollateral
+          position={position}
+          market={market}
+          coin={coin}
+          wallet={wallet}
+          onDone={onDone}
+        />
+      ) : (
+        <>
       <div className={s.mfield}>
         <div className={s.mfieldTop}>
           <span className={s.lbl}>{ACTIONS.find((a) => a.id === action)?.label}</span>
@@ -669,6 +693,217 @@ function Manage({
       </button>
 
       <TxStatus state={state} onDismiss={reset} />
+        </>
+      )}
     </Modal>
+  );
+}
+
+/* ---------------------------------------------------------------------------
+   Close using collateral
+   --------------------------------------------------------------------------- */
+
+/**
+ * How much of the quoted collateral the visitor is willing to lose to the price
+ * moving between the quote and the block their transaction lands in.
+ *
+ * There is no "0%" here on purpose. The floor is derived from a quote taken at
+ * one block against a pool anybody may trade in the next, so a floor equal to
+ * the quote is a transaction that reverts on any adverse tick — it does not
+ * protect harder, it just fails. The other end is bounded too: 5% is the widest
+ * offered, because past that the control stops being a safety rail.
+ */
+const TOLERANCES = [
+  { bps: 50, label: "0.5%" },
+  { bps: 100, label: "1%" },
+  { bps: 300, label: "3%" },
+  { bps: 500, label: "5%" },
+];
+
+function CloseUsingCollateral({
+  position,
+  market,
+  coin,
+  wallet,
+  onDone,
+}: {
+  position: Position;
+  market: Market;
+  coin?: Market["collateral"][number];
+  wallet: Wallet;
+  onDone: () => void;
+}) {
+  const { state, send, reset } = useTx();
+  const [toleranceBps, setToleranceBps] = useState(100);
+
+  const busy = state.phase === "signing" || state.phase === "pending";
+  /* Held while a close is in flight — see `useCloseQuote`. Re-quoting against a
+     position that is mid-close answers "already closed", which would replace a
+     correct preview with an error at the moment it succeeds. */
+  const { quote, loading, refresh } = useCloseQuote(position.id, wallet.account, busy);
+
+  const collDecimals = coin?.decimals ?? 18;
+  const cbDecimals = market.cbDecimals;
+  const collSymbol = coin?.symbol ?? "the collateral";
+
+  const returned = quote?.kind === "ok" ? quote.returned : undefined;
+  const sold = returned === undefined ? undefined : position.collateralAmount - returned;
+
+  /**
+   * What actually gets signed.
+   *
+   * All `bigint`: this is a `uint256` the router enforces, and taking a
+   * percentage of an 18-decimal amount through a double is the rounding that
+   * `exactAmount` exists elsewhere in this file to avoid.
+   */
+  const floor =
+    returned === undefined ? undefined : (returned * BigInt(10_000 - toleranceBps)) / 10_000n;
+
+  const submit = async () => {
+    if (!wallet.walletClient || !wallet.account || floor === undefined) return;
+    const client = wallet.walletClient;
+    const account = wallet.account;
+
+    const ok = await send([
+      {
+        label: "Closing with collateral",
+        run: async () => {
+          const { request } = await publicClient.simulateContract({
+            account,
+            address: DEPLOYMENT.lending,
+            abi: lendingAbi,
+            functionName: "closeUsingCollateral",
+            args: [position.id, floor],
+          });
+          return client.writeContract(request);
+        },
+        describe: (e) => describeCloseError(e, cbDecimals, BORROWED, collSymbol),
+      },
+    ]);
+    if (ok) onDone();
+  };
+
+  /* Not a fault in what was asked for, and not something a different amount
+     fixes — this loan is past the point where its own collateral can buy back
+     its debt, so there is no quote, no tolerance to pick and no button worth
+     showing. Rendering the panel anyway fills it with dashes under a red box,
+     which reads as broken rather than as refused. What is left is the one number
+     that ends it, which the contract measured by really selling the collateral
+     and then throwing the sale away. */
+  if (quote?.kind === "short")
+    return (
+      <p className={s.problem}>
+        This loan cannot close this way. Selling all{" "}
+        {formatAmount(position.collateralAmount, collDecimals)} {collSymbol} raises less {BORROWED}{" "}
+        than the {formatAmount(position.debtCB, cbDecimals)} {BORROWED} it owes — it comes up{" "}
+        {formatAmount(quote.shortfall, cbDecimals)} {BORROWED} short. Add that much to your wallet
+        and use Repay, or add collateral first and try again.
+      </p>
+    );
+
+  return (
+    <>
+      {quote?.kind === "error" ? <p className={s.problem}>{quote.message}</p> : null}
+
+      <div className={s.mfield}>
+        <div className={s.mfieldTop}>
+          <span className={s.lbl}>You keep</span>
+          <span className={s.sp} />
+          <span className={s.tokenStatic}>{coin?.symbol ?? ""}</span>
+        </div>
+        <div className={s.qbig}>
+          {returned !== undefined ? formatAmount(returned, collDecimals) : loading ? "…" : "—"}
+        </div>
+        <div className={s.under}>
+          <span>
+            {coin && returned !== undefined
+              ? formatWeth(valueInWeth(returned, collDecimals, coin.unitWeth))
+              : "—"}
+          </span>
+          <span className={s.sp} />
+          <button type="button" className={s.pct} onClick={refresh} disabled={loading || busy}>
+            {loading ? "Quoting…" : "Re-quote"}
+          </button>
+        </div>
+      </div>
+
+      <div className={s.after}>
+        <span className={s.lbl}>What happens</span>
+
+        <dl className={s.readout}>
+          <div className={s.rd}>
+            <dt>Debt cleared</dt>
+            <dd>
+              {formatAmount(position.debtCB, cbDecimals)} {BORROWED}
+            </dd>
+          </div>
+          <div className={s.rd}>
+            <dt>{collSymbol} sold for it</dt>
+            <dd>{sold !== undefined ? formatAmount(sold, collDecimals) : "—"}</dd>
+          </div>
+          <div className={s.rd}>
+            <dt>Loan to value</dt>
+            <dd>
+              <span className={s.delta}>
+                <span className={s.was}>{(Number(position.ltvBps) / 100).toFixed(1)}%</span>
+                <span aria-hidden="true">→</span>
+                <span data-tone="safe">closed</span>
+              </span>
+            </dd>
+          </div>
+        </dl>
+
+        <div className={s.tolRow}>
+          <span className={s.lbl}>Price tolerance</span>
+          <span className={s.sp} />
+          <div className={s.pcts}>
+            {TOLERANCES.map((t) => (
+              <button
+                key={t.bps}
+                type="button"
+                className={s.pct}
+                aria-pressed={toleranceBps === t.bps}
+                data-on={toleranceBps === t.bps ? "" : undefined}
+                onClick={() => setToleranceBps(t.bps)}
+              >
+                {t.label}
+              </button>
+            ))}
+          </div>
+        </div>
+
+        <dl className={s.readout}>
+          <div className={s.rd}>
+            <dt>You get back at least</dt>
+            <dd>
+              {floor !== undefined ? `${formatAmount(floor, collDecimals)} ${coin?.symbol ?? ""}` : "—"}
+            </dd>
+          </div>
+        </dl>
+
+        <p className={s.note} data-tone="safe">
+          {/* The two things a borrower actually needs to know here: that this
+              costs them no $CB, and that the figure above is a real swap rather
+              than an average — with the one sentence that says what the
+              tolerance is for. */}
+          Sells only as much {collSymbol} as the debt costs and returns the rest. You need no{" "}
+          {BORROWED} in your wallet, and there is nothing to approve. The figure above is a real
+          swap run against the pool at this block, not an average price — if the pool moves before
+          your transaction lands, the floor is what protects you: below it the close reverts and the
+          loan is untouched.
+        </p>
+      </div>
+
+      <button
+        type="button"
+        className={`${s.btn} ${s.primary}`}
+        onClick={submit}
+        disabled={busy || floor === undefined}
+      >
+        {busy ? "Working…" : loading && !quote ? "Quoting…" : `Close #${position.id} using collateral`}
+      </button>
+
+      <TxStatus state={state} onDismiss={reset} />
+    </>
   );
 }
