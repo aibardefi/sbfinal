@@ -24,6 +24,7 @@ import {
 import {
   borrowForLtv,
   collateralForLtv,
+  describeBorrowError,
   describeError,
   exactAmount,
   formatAmount,
@@ -47,7 +48,7 @@ import { approvalStep, useTx, type Step } from "@/lib/tx";
 import { useWallet } from "@/lib/wallet";
 import { useEntrance } from "@/lib/useEntrance";
 import { ConnectPanel } from "./protocol/ConnectPanel";
-import { LEVERAGE_STEPS, LoopSetup, lockLabelOf } from "./protocol/LoopSetup";
+import { LEVERAGE_PRESETS, LoopSetup, lockLabelOf } from "./protocol/LoopSetup";
 import s from "./ProtocolSection.module.css";
 import t from "./protocol/theme.module.css";
 
@@ -193,8 +194,28 @@ export function ProtocolSection() {
   const tone = riskTone(risk);
   const drop = dropToLiquidation(ltv);
 
-  /** The most $CB the current lock supports, at the UI's shaded cap. */
-  const maxBorrowWei = coin ? borrowForLtv(lockWei, UI_MAX_LTV, coin, cbDecimals, cbUnitWeth) : 0n;
+  /**
+   * The most $CB this form can actually get, which is the smallest of three
+   * limits and not just the ratio.
+   *
+   * The collateral decides one of them — `borrowForLtv` at the UI's shaded cap.
+   * The desk decides the other two: it cannot lend more $CB than it holds, and
+   * `MAX_POSITION_DEBT_BPS` says one position may owe at most a share of that.
+   * A "Max" that ignores either fills the field with a number the simulate then
+   * refuses, which is the one thing a Max button must never do.
+   *
+   * `positionDebtCap` is the whole of the second limit here because this form
+   * only ever opens a *new* position, whose total debt is the borrow. Topping
+   * up an existing one is measured against its current debt too — see the
+   * Borrow tab in `Positions`.
+   */
+  const ltvMaxBorrowWei = coin ? borrowForLtv(lockWei, UI_MAX_LTV, coin, cbDecimals, cbUnitWeth) : 0n;
+  const deskMaxBorrowWei = market.data
+    ? market.data.positionDebtCap < market.data.available
+      ? market.data.positionDebtCap
+      : market.data.available
+    : ltvMaxBorrowWei;
+  const maxBorrowWei = ltvMaxBorrowWei < deskMaxBorrowWei ? ltvMaxBorrowWei : deskMaxBorrowWei;
 
   /**
    * The ruler moves whichever field is not pinned.
@@ -226,8 +247,25 @@ export function ProtocolSection() {
   const underMinimum = !!coin && lockWei > 0n && lockWei < coin.minCollateral;
   const overCap = ltv > UI_MAX_LTV;
   const enoughInventory = market.data ? borrowWei <= market.data.available : true;
+  /* The concentration limit, checked separately from the inventory because the
+     two are different refusals with different remedies: "the desk is dry" is
+     waiting for a donation, and this one is borrowing less or opening a second
+     position. The contract asks them in this order too. */
+  const overPositionCap = market.data ? borrowWei > market.data.positionDebtCap : false;
 
-  const blocker = !market.data
+  /**
+   * Why this deposit cannot open anything, whatever is borrowed against it.
+   *
+   * Split from the amount-shaped refusals below because the levered open does
+   * not use the borrow field at all — `openLeveragedPosition` sizes its own
+   * borrow from the multiple. Folding the two together disabled the leverage
+   * buttons whenever the *plain* form's amount was wrong, which after the
+   * concentration limit arrived meant any deposit big enough for 60% of it to
+   * pass the cap: the visitor was refused leverage outright instead of being
+   * offered the multiple that fits. These are the reasons that really do apply
+   * to both paths.
+   */
+  const depositBlocker = !market.data
     ? undefined
     : market.data.paused
       ? "New borrowing is paused. Repaying and adding collateral still work."
@@ -236,18 +274,33 @@ export function ProtocolSection() {
            visitor to discover by pressing the button — `loadMarket` deliberately
            carries on with a zero so the rest of the page still works. */
         market.data.cbUnitWeth <= 0n
-        ? `${BORROWED} cannot be priced right now — its pool has not traded recently enough for the contract's average. Borrowing will refuse until it does; repaying and adding collateral are unaffected.`
+        ? /* With the contract's own figures where they are available. The
+             wordless version said only "has not traded recently enough", which
+             is both vaguer than what the revert carries and misleading about
+             what counts as a trade — see `Market.cbPriceGap`. */
+          market.data.cbPriceGap
+          ? `${BORROWED} cannot be priced right now — its pool last moved ${Math.round(market.data.cbPriceGap.age / 60)} minutes ago and the contract averages over trades no older than ${Math.round(market.data.cbPriceGap.max / 60)}. Only a trade that shifts the price counts; small swaps leave it in the same tick and record nothing. Borrowing and withdrawing refuse until one does — repaying, adding collateral and closing a position are unaffected.`
+          : `${BORROWED} cannot be priced right now — its pool has not traded recently enough for the contract's average. Borrowing will refuse until it does; repaying and adding collateral are unaffected.`
         : coin && !coin.enabled
         ? `${coin.symbol} is not being accepted for new loans at the moment.`
         : overBalance
           ? `That is more ${coin?.symbol ?? ""} than this wallet holds.`
           : underMinimum
             ? `Below the ${formatAmount(coin!.minCollateral, coin!.decimals)} ${coin!.symbol} minimum this coin opens with.`
-            : overCap
-              ? `That works out at ${ltv.toFixed(1)}% — over the ${UI_MAX_LTV}% this page will let you reach.`
-              : !enoughInventory
-                ? `The desk only has ${formatAmount(market.data.available, cbDecimals)} ${BORROWED} left to lend.`
-                : undefined;
+            : undefined;
+
+  /** Why *this borrow amount* is wrong. Only the plain form is subject to these. */
+  const amountBlocker = !market.data
+    ? undefined
+    : overCap
+      ? `That works out at ${ltv.toFixed(1)}% — over the ${UI_MAX_LTV}% this page will let you reach.`
+      : !enoughInventory
+        ? `The desk only has ${formatAmount(market.data.available, cbDecimals)} ${BORROWED} left to lend.`
+        : overPositionCap
+          ? `One loan may only owe ${market.data.positionDebtCapBps / 100}% of what the desk holds — ${formatAmount(market.data.positionDebtCap, cbDecimals)} ${BORROWED} right now. Borrow less, or open a second position for the rest.`
+          : undefined;
+
+  const blocker = depositBlocker ?? amountBlocker;
 
   const ready = !!coin && lockWei > 0n && borrowWei > 0n && !blocker;
 
@@ -270,6 +323,12 @@ export function ProtocolSection() {
           });
           return client.writeContract(request);
         },
+        /* The cap is measured against the inventory at the block this lands in,
+           and the figures above came from a poll up to 30 seconds old — so the
+           form can be inside the limit and the simulate still refuse. When it
+           does, this reports the contract's own two numbers rather than the
+           page's stale ones. */
+        describe: (e) => describeBorrowError(e, cbDecimals, BORROWED),
       },
     ];
 
@@ -727,23 +786,37 @@ export function ProtocolSection() {
                 </button>
 
                 {/* The levered way to open the same loan, under the plain one and
-                    never in front of it. Each multiple is a *forecast* — what the
-                    rounds behind it come to at today's fees — so the modal shows
-                    the arithmetic and lets the count be changed before anything is
-                    signed. Hidden entirely while the form has no amount in it,
-                    because "3x" of nothing is not an offer. */}
-                {LIVE && lockWei > 0n && coin ? (
+                    never in front of it. These are entry points into the slider
+                    in the sheet, not the settings themselves — the contract takes
+                    any multiple between its own bounds, so the sheet opens on
+                    whichever of these was pressed and the visitor moves it from
+                    there. Each is a *forecast*, so the arithmetic is shown before
+                    anything is signed.
+
+                    Shown with the form empty, disabled rather than absent. It
+                    used to appear only once an amount had been typed, on the
+                    grounds that "3x" of nothing is not an offer — true, but it
+                    also meant leverage existed only for people who already knew
+                    to look for it, since nothing on the opening screen hinted
+                    that it was there. Disabled says both things at once: this
+                    exists, and it needs an amount first. */}
+                {LIVE && coin ? (
                   <div className={s.levRow}>
                     <span className={s.levLbl}>or open levered</span>
-                    {LEVERAGE_STEPS.map((step) => (
+                    {LEVERAGE_PRESETS.map((multiple) => (
                       <button
-                        key={step.multiple}
+                        key={multiple}
                         type="button"
                         className={s.lev}
-                        disabled={!ready}
-                        onClick={() => setLevering(step.multiple)}
+                        /* Not `!ready`: that is the plain form's readiness, and
+                           a borrow amount this path never sends. What stops a
+                           levered open is the deposit — see `depositBlocker` —
+                           or there being no deposit yet, which is now a disabled
+                           button rather than an absent row. */
+                        disabled={!!depositBlocker || lockWei <= 0n}
+                        onClick={() => setLevering(multiple)}
                       >
-                        {step.multiple}x
+                        {multiple}x
                       </button>
                     ))}
                   </div>
@@ -842,7 +915,7 @@ export function ProtocolSection() {
         theme={theme}
         wallet={wallet}
         coin={coin}
-        cbUnitWeth={cbUnitWeth}
+        market={market.data}
         lockWei={lockWei}
         lockLabel={lockLabelOf(lockWei, coin)}
         targetMultiple={levering ?? 2}

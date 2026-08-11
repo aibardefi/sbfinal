@@ -1,27 +1,27 @@
 /**
- * Leverage looping: borrow to a target ratio, swap the $CB into the collateral,
- * put it back in the same position, and go round again.
+ * Levered opening: borrow against the seed, spend all of it buying more of the
+ * same collateral, and book the two together as one position.
  *
  * **All of it happens in one transaction, and none of it happens here.**
- * `CBLending.openPositionLoop` runs the whole cycle inside a single call, so this
- * file is a forecast and a call site and nothing more.
+ * `CBLending.openLeveragedPosition` runs the whole thing inside a single call,
+ * so this file is a forecast and a call site and nothing more.
  *
- * That is worth a note, because the obvious client-side version does not work and
- * this repo carried one for a while. The cycle alternates between two contracts,
- * and no batching primitive on this chain spans both: `CBLending` has no
- * `multicall`, SwapRouter02's `multicall` is a `delegatecall` into itself so it
- * batches swaps and nothing else, and Multicall3 is worse than useless — its
+ * That is worth a note, because the obvious client-side version does not work
+ * and this repo carried one for a while. The cycle alternates between two
+ * contracts, and no batching primitive on this chain spans both: `CBLending` has
+ * no `multicall`, SwapRouter02's `multicall` is a `delegatecall` into itself so
+ * it batches swaps and nothing else, and Multicall3 is worse than useless — its
  * `aggregate3` runs every call with Multicall3 as `msg.sender`, so `borrowCB`
  * reverts `NotPositionOwner`, and in the version where it did not the borrowed
- * $CB would land in Multicall3's own balance and stay there. Doing it from
- * outside therefore meant a sequence of two approvals and three transactions per
- * round — 62 signatures at the ceiling — that could be abandoned halfway and
- * leave a real, half-built, more indebted position behind.
+ * $CB would land in Multicall3's own balance and stay there.
  *
- * Putting the loop in the lending contract removes all of that. `_openPosition`
- * is reached by a private jump rather than a CALL, so `msg.sender` is still the
- * visitor and the position belongs to them; every ordinary path afterwards works
- * on it and the Positions screen lists it like any other loan.
+ * **This is not the old loop renamed.** `openPositionLoop` is gone from the
+ * deployed implementation. It borrowed and swapped in rounds, converged on the
+ * LTV cap wherever you pointed it, and handed back the trailing borrow as $CB.
+ * `openLeveragedPosition` borrows once, swaps once, and rests at `(L-1)/L` — so
+ * the multiple, not a target ratio, is what the visitor chooses, and nothing is
+ * handed back. Every figure below is computed from that shape; none of the
+ * round-by-round arithmetic survived.
  */
 
 import type { Address, WalletClient } from "viem";
@@ -31,21 +31,20 @@ import { type CollateralToken } from "./protocol";
 import { approvalStep, type Step } from "./tx";
 
 /**
- * How much to add to the estimate before sending `openPositionLoop`.
+ * How much to add to the estimate before sending `openLeveragedPosition`.
  *
  * `eth_estimateGas` measures the call against the state of one block; this call
- * then executes against a later one, and almost everything it does is sensitive
- * to that gap. Each iteration swaps a Uniswap V3 pool, and the cost of a swap
- * depends on how many initialised ticks it crosses — a figure that changes with
- * every trade anyone else makes in between. The oracle reads write observations,
- * the position's storage slots go from cold to warm in an order that shifts, and
- * the loop's own iteration count can differ once headroom is recomputed at the
- * real prices. In practice the estimate came in 1–2% short.
+ * then executes against a later one, and the expensive part of it is sensitive
+ * to that gap. The swap's cost depends on how many initialised ticks it crosses,
+ * which changes with every trade anyone else makes in between; the oracle reads
+ * write observations, and the position's storage slots go from cold to warm in
+ * an order that shifts.
  *
  * 30% is far more than that gap, and deliberately so: on this chain unused gas
  * is refunded, so an over-estimate costs nothing while an under-estimate costs
- * the whole fee for a reverted transaction and leaves no position behind. The
- * only real ceiling is the block limit, and a 20-round loop is nowhere near it.
+ * the whole fee for a reverted transaction and leaves no position behind. One
+ * swap rather than the old loop's twenty makes the estimate steadier, not
+ * exact — the buffer is cheap enough to keep either way.
  *
  * This is not applied globally. Everything else the site sends is a single
  * `borrow`, `approve` or `repay` whose gas is nearly constant, and letting the
@@ -57,126 +56,183 @@ const withGasBuffer = (estimate: bigint) => (estimate * (10_000n + GAS_BUFFER_BP
 
 const lending = { address: DEPLOYMENT.lending, abi: lendingAbi } as const;
 
+/** Basis points, as the contract counts them. */
+const BPS = 10_000;
+
 /**
- * Whether the deployed contract can do the loop itself.
+ * Whether the deployed contract can open a levered position, and between which
+ * multiples.
  *
- * Read from the chain, not written down. `openPositionLoop` arrived in an
- * implementation this proxy had not been pointed at yet, and the difference
- * between "the button is missing" and "the button takes your money and reverts"
- * is this check. It resolves the proxy's ERC-1967 implementation slot and looks
- * for the selector in that implementation's code, so it started answering true
- * the moment the upgrade landed and needed nothing in this repo changed. It
- * stays for the same reason in reverse: an implementation rolled back would turn
- * the button off rather than break it.
+ * Read from the chain, not written down, and the reason is on display in this
+ * file's history: the function this repo called a month ago no longer exists on
+ * the implementation. The difference between "the button is missing" and "the
+ * button takes your money and reverts" is this check. It resolves the proxy's
+ * ERC-1967 implementation slot and looks for the selector in that
+ * implementation's code, so an upgrade that adds it turns the control on with
+ * nothing in this repo changed — and one that removes it turns the control off
+ * rather than breaking it, which is exactly what has just happened once.
  *
- * Cached for the page's lifetime: it is 20 KB of bytecode and the answer only
+ * The bounds come back with it. They are the ends of the slider, and a slider
+ * whose ends disagree with the contract is a control that offers a revert.
+ *
+ * Cached for the page's lifetime: it is 21 KB of bytecode and the answer only
  * changes on an upgrade, which is a reload away.
  */
 const ERC1967_IMPL_SLOT = "0x360894a13ba1a3210667c828492db98dca3e2076cc3735a920a3ca505d382bbc";
-/** `openPositionLoop(address,uint256,uint256,uint256)`. */
-const OPEN_LOOP_SELECTOR = "eebd7612";
-let openLoopSupport: Promise<boolean> | undefined;
+/** `openLeveragedPosition(address,uint256,uint256)`. */
+const OPEN_LEVERAGED_SELECTOR = "cdfcbbf7";
 
-export function supportsOpenLoop(): Promise<boolean> {
-  openLoopSupport ??= (async () => {
+export type LeverageSupport = {
+  /** Whether the implementation carries `openLeveragedPosition` at all. */
+  deployed: boolean;
+  /** MIN_LEVERAGE_BPS / MAX_LEVERAGE_BPS, as multiples. 1.0001 and 4.5 today. */
+  min: number;
+  max: number;
+  /** `maxSlippageBps` as a fraction — how far below the TWAP a fill may land. */
+  slippage: number;
+};
+
+/* The contract's own values, used only when the reads fail. Deliberately the
+   conservative end: a slider that offers less than the contract allows costs a
+   visitor some leverage, one that offers more costs them a reverted simulate. */
+const FALLBACK: Omit<LeverageSupport, "deployed"> = { min: 1.0001, max: 4.5, slippage: 0.02 };
+
+let support: Promise<LeverageSupport> | undefined;
+
+export function leverageSupport(): Promise<LeverageSupport> {
+  support ??= (async () => {
     try {
       const slot = await publicClient.getStorageAt({
         address: DEPLOYMENT.lending,
         slot: ERC1967_IMPL_SLOT,
       });
-      if (!slot) return false;
+      if (!slot) return { deployed: false, ...FALLBACK };
       const impl = `0x${slot.slice(26)}` as Address;
       const code = await publicClient.getBytecode({ address: impl });
-      return !!code && code.includes(OPEN_LOOP_SELECTOR);
+      const deployed = !!code && code.includes(OPEN_LEVERAGED_SELECTOR);
+      if (!deployed) return { deployed: false, ...FALLBACK };
+
+      /* Settled, not `all`: an older implementation may carry the function
+         without the getters, and losing the whole capability check over a
+         missing constant would turn a working button off. */
+      const [min, max, slip] = await Promise.allSettled([
+        publicClient.readContract({ ...lending, functionName: "MIN_LEVERAGE_BPS" }),
+        publicClient.readContract({ ...lending, functionName: "MAX_LEVERAGE_BPS" }),
+        publicClient.readContract({ ...lending, functionName: "maxSlippageBps" }),
+      ]);
+      const bps = (r: PromiseSettledResult<bigint>, fallback: number) =>
+        r.status === "fulfilled" && r.value > 0n ? Number(r.value) / BPS : fallback;
+
+      return {
+        deployed: true,
+        min: bps(min, FALLBACK.min),
+        max: bps(max, FALLBACK.max),
+        slippage: bps(slip, FALLBACK.slippage),
+      };
     } catch {
       // A read that failed is not evidence the function is there.
-      return false;
+      return { deployed: false, ...FALLBACK };
     }
   })();
-  return openLoopSupport;
+  return support;
 }
 
-export type OpenLoopProjection = {
-  loops: number;
-  /** Collateral at the end, as a multiple of the seed deposit. */
+export type LeverageProjection = {
+  /** What was asked for. */
+  leverage: number;
+  /** Collateral at the end, as a multiple of the seed. Under `leverage`, by the
+      swap's cost — the contract buys `(L-1)` seeds worth and the fill is short. */
   collateralMultiple: number;
-  /** Debt at the end, in the same units. */
+  /** Debt at the end, in the same units. Exactly `L - 1`: it is sized from the
+      TWAP before the swap and does not move with the fill. */
   debtMultiple: number;
-  /** Equity at the end vs the seed. Counts the $CB handed back — see below. */
+  /** Stake at the end vs the seed. Nothing is handed back, so this is all of it. */
   equityMultiple: number;
-  /** $CB the run returns unswapped, as a multiple of the seed. */
-  cbReturnedMultiple: number;
-  /** Where it lands. The contract's loop ends ON the target, not under it. */
-  finalLtv: number;
+  /** Where it comes to rest at the expected fill. */
+  ltv: number;
+  /** Where it comes to rest if the swap fills at the floor the contract allows. */
+  worstLtv: number;
   dropToLiquidation: number;
+  /** The two pool fees, compounded — see `swap.ts`. */
   feeBps: number;
+  /** True when even the expected fill breaks the cap, so the open cannot work. */
+  overCap: boolean;
+  /** True when only a bad fill breaks it: it will usually go through, and the
+      simulate is what settles it. */
+  atRisk: boolean;
 };
 
 /**
- * What `openPositionLoop` does, modelled call for call.
+ * What `openLeveragedPosition` does, in the contract's own terms.
  *
- * Two of its behaviours change the numbers, and both come straight from the
- * contract rather than from a tidier story about what looping ought to do.
+ * One borrow, one swap, and an identity worth stating because every number here
+ * falls out of it. The contract buys `(L - 1)` seeds worth of collateral and
+ * books `seed + bought` against a debt worth `(L - 1)` seeds, so:
  *
- * **The trailing borrow is not swapped.** The contract borrows once at the open
- * and once at the end of every iteration, so `loops` iterations perform `loops`
- * swaps and `loops + 1` borrows — and `if (ctx.pendingCB != 0) CB.safeTransfer`
- * hands that last borrow to the visitor. It is not lost; it is $CB in their
- * wallet, and the equity line below counts it. `loops == 0` is therefore exactly
- * a plain borrow at the target, with equity 1.00x and nothing spent on fees.
+ *   collateral = 1 + (L - 1)(1 - cost)      debt = L - 1
+ *   stake      = collateral - debt = 1 - (L - 1) · cost
+ *   LTV        = debt / collateral
  *
- * **It finishes on the target, not below it.** A loop that ended with a deposit
- * would push the ratio down; this one ends with a borrow, which pins it at
- * `targetLtvBps`. That is the more dangerous resting place and the liquidation
- * figure is computed from it.
+ * The stake line is the one to read twice. The leverage costs exactly `(L - 1)`
+ * swap fees before any price has moved — at 4x and a 1.99% trip that is 6% of
+ * the deposit gone the instant it opens, and the screen shows it as 0.94x rather
+ * than describing it.
  *
- * Price impact is not modelled, so every figure here is a best case.
+ * **The debt does not vary with the fill and the collateral does.** The borrow
+ * is quoted from the TWAP; the swap then returns whatever it returns. So a bad
+ * fill lands entirely on the collateral side and pushes the real LTV *above*
+ * `(L-1)/L`, which is why `worstLtv` is computed at the contract's slippage
+ * floor and not at the fee. `_openPosition` re-reads the oracle afterwards and
+ * reverts `LtvTooHigh` past 80%, unwinding the swap and the seed pull with it —
+ * so the failure is free, but it is a failure, and the screen says which
+ * multiples can reach it.
+ *
+ * Price impact is not modelled beyond the pool fees, so `ltv` is a best case and
+ * `worstLtv` is the contract's own worst case. The truth is between them.
  */
-export function projectOpenLoop({
-  collateralWeth,
-  loops,
-  targetLtv,
+export function projectLeverage({
+  leverage,
   feeBps,
+  slippage,
+  maxLtv,
   liqLtv,
 }: {
-  collateralWeth: number;
-  loops: number;
-  targetLtv: number;
+  leverage: number;
   feeBps: number;
+  /** `maxSlippageBps` as a fraction. The floor the swap may fill at. */
+  slippage: number;
+  maxLtv: number;
   liqLtv: number;
-}): OpenLoopProjection {
-  const keep = 1 - feeBps / 10_000;
-  const t = targetLtv / 100;
-  const c0 = collateralWeth;
+}): LeverageProjection {
+  const borrowed = Math.max(0, leverage - 1);
+  const cost = feeBps / BPS;
 
-  let c = c0;
-  // The opening borrow, which is the first iteration's $CB.
-  let pending = t * c0;
-  let d = pending;
+  const ltvAt = (fill: number) => {
+    const collateral = 1 + borrowed * (1 - fill);
+    return collateral > 0 ? (borrowed / collateral) * 100 : 0;
+  };
 
-  for (let i = 0; i < loops; i++) {
-    if (pending <= 0) break;
-    c += pending * keep; // swapped, and deposited
-    const borrow = t * c - d;
-    if (borrow <= 0) {
-      pending = 0;
-      break;
-    }
-    d += borrow;
-    pending = borrow;
-  }
+  const collateralMultiple = 1 + borrowed * (1 - cost);
+  const ltv = ltvAt(cost);
+  /* The swap will not accept a fill below this, so no outcome is worse — but the
+     contract's health check does not care why the collateral is short, and at a
+     `maxSlippageBps` of 1000 this is what puts the top of the range in reach of
+     `LtvTooHigh`. Measured at whichever is worse, since a slippage setting
+     tighter than the pool fees does not make the fee go away. */
+  const worstLtv = ltvAt(Math.max(cost, slippage));
 
-  const equity = c - d + pending;
-  const finalLtv = c > 0 ? (d / c) * 100 : 0;
   return {
-    loops,
-    collateralMultiple: c0 > 0 ? c / c0 : 0,
-    debtMultiple: c0 > 0 ? d / c0 : 0,
-    equityMultiple: c0 > 0 ? equity / c0 : 0,
-    cbReturnedMultiple: c0 > 0 ? pending / c0 : 0,
-    finalLtv,
-    dropToLiquidation: finalLtv > 0 ? Math.max(0, (1 - finalLtv / liqLtv) * 100) : 100,
+    leverage,
+    collateralMultiple,
+    debtMultiple: borrowed,
+    // Nothing is handed back — every borrowed token was spent on collateral.
+    equityMultiple: collateralMultiple - borrowed,
+    ltv,
+    worstLtv,
+    dropToLiquidation: ltv > 0 ? Math.max(0, (1 - ltv / liqLtv) * 100) : 100,
     feeBps,
+    overCap: ltv > maxLtv,
+    atRisk: ltv <= maxLtv && worstLtv > maxLtv,
   };
 }
 
@@ -192,51 +248,53 @@ export function projectOpenLoop({
  * `approvalStep` is for. So this is two signatures the first time and one
  * thereafter.
  *
- * There is deliberately no slippage argument to pass through. The contract
- * derives each swap's floor from the same TWAP ticks that sized the borrow; a
- * caller-supplied number would be a second opinion the contract has not agreed
- * to, which is the same rule the rest of `protocol.ts` follows about prices.
+ * There is deliberately no slippage argument to pass through, and the contract
+ * would not take one: it derives the swap's floor from the same TWAP ticks that
+ * sized the borrow. A caller-supplied number would be a second opinion the
+ * contract has not agreed to, which is the same rule the rest of `protocol.ts`
+ * follows about prices.
  */
-export async function openLoopSteps({
+export async function openLeveragedSteps({
   wallet,
   account,
   coin,
   lockWei,
-  loops,
-  targetLtv,
+  leverage,
 }: {
   wallet: WalletClient;
   account: Address;
   coin: CollateralToken;
   lockWei: bigint;
-  loops: number;
-  targetLtv: number;
+  /** The multiple, as shown on the slider. Converted to bps here, once. */
+  leverage: number;
 }): Promise<Step[]> {
-  /* Basis points, and the contract's own units. `targetLtvBps` is checked
-     against MAX_LTV_BPS on chain, so a target over 80% comes back as
-     `TargetLtvOutOfBounds` rather than being quietly clamped here. */
-  const targetBps = BigInt(Math.round(targetLtv * 100));
+  /* The contract's own units, and checked against MIN/MAX_LEVERAGE_BPS on
+     chain — so a multiple outside the range comes back as
+     `LeverageOutOfBounds` rather than being quietly clamped here. */
+  const leverageBps = BigInt(Math.round(leverage * BPS));
 
-  const args = [coin.address, lockWei, targetBps, BigInt(loops)] as const;
+  const args = [coin.address, lockWei, leverageBps] as const;
 
   return [
     ...(await approvalStep(wallet, account, coin.address, coin.symbol, lockWei)),
     {
-      label: `Opening and looping ${loops}x`,
+      label: `Opening at ${leverage.toFixed(2)}x`,
       run: async () => {
         // Still simulates first, for the same reason everything else here does:
-        // the contract's own revert reaches the visitor as a sentence.
+        // the contract's own revert reaches the visitor as a sentence. This is
+        // also the only thing that can settle whether a fill will clear the LTV
+        // cap, which is why the screen warns rather than blocks.
         const { request } = await publicClient.simulateContract({
           account,
           ...lending,
-          functionName: "openPositionLoop",
+          functionName: "openLeveragedPosition",
           args,
         });
 
         const gas = await publicClient.estimateContractGas({
           account,
           ...lending,
-          functionName: "openPositionLoop",
+          functionName: "openLeveragedPosition",
           args,
         });
 

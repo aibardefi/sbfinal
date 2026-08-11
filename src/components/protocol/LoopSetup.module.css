@@ -9,57 +9,17 @@
   color: var(--p1-dim);
 }
 
-/* Three settings, equal weight. A slider was the wrong instrument here: what is
-   being chosen is one of three named outcomes, not a position on a continuum,
-   and every value in between cost a round without reaching the next multiple. */
-.choice {
-  display: grid;
-  grid-template-columns: repeat(3, 1fr);
-  gap: 0.4rem;
-}
-.opt {
-  font: inherit;
-  display: grid;
-  gap: 0.1rem;
-  justify-items: center;
-  padding: 0.6rem 0.3rem;
-  border: 2px solid color-mix(in srgb, var(--p1-ink) 14%, transparent);
-  border-radius: var(--p1-r);
-  background: transparent;
-  color: var(--p1-ink);
-  cursor: pointer;
-  min-width: 0;
-}
-.opt b {
-  font-size: 1.15rem;
-  font-weight: 700;
-  font-variant-numeric: tabular-nums;
-  line-height: 1.1;
-}
-.opt small {
-  font-size: 0.66rem;
-  color: var(--p1-dim);
-  white-space: nowrap;
-}
-.opt:hover:not(:disabled) {
-  border-color: color-mix(in srgb, var(--p1-accent) 55%, transparent);
-}
-/* The chosen one carries the accent, so which is selected survives a glance. */
-.opt[aria-pressed="true"] {
-  border-color: var(--p1-accent);
-  background: color-mix(in srgb, var(--p1-accent) 12%, transparent);
-}
-.opt[aria-pressed="true"] small {
-  color: var(--p1-ink);
-}
-.opt:focus-visible {
-  outline: 2px solid var(--p1-accent);
-  outline-offset: 2px;
-}
-.opt:disabled {
-  opacity: 0.45;
-  cursor: default;
-}
+/* The three fixed settings that used to sit here are gone, and so is the note
+   under them arguing that a slider was the wrong instrument. That note was
+   right about `openPositionLoop`: it took a whole number of rounds, so three
+   buttons were three real outcomes and every value between them cost a round
+   without reaching the next multiple. `openLeveragedPosition` takes
+   `leverageBps` and does one swap, so the quantity really is continuous and
+   2.65x is as buildable as 3x. The control now lives in LeverageSlider.module
+   .css, with 2x / 3x / 4x kept as marks and quick jumps on it.
+   Left as a comment rather than deleted because "why is this a slider" is the
+   question the next person will ask, and the answer is that the contract
+   changed shape underneath it. */
 
 /* The way out to the long version. Quiet and small on purpose — it is an offer,
    not a warning, and the warnings it leads to are the reason it exists. */

@@ -130,35 +130,96 @@ export const lendingAbi = [
     outputs: [],
   },
   /**
-   * The leverage loop, in one transaction, inside the lending contract itself.
+   * A levered open, in one transaction, inside the lending contract itself.
    *
-   * This is why there is no looper contract in this repo and no thirty-signature
-   * sequence behind the levered open. `_openPosition` is reached by a private
-   * jump rather than a CALL, so `msg.sender` is still the visitor and the
-   * position belongs to them — every ordinary path afterwards (`repay`,
-   * `addCollateral`, `withdrawCollateral`, `borrowCB`) works on it, and the
-   * site's Positions screen lists it like any other loan.
+   * This replaces `openPositionLoop`, which is gone from the deployed
+   * implementation — checked, not assumed: `0x17237d84…` carries `cdfcbbf7` and
+   * not `eebd7612`. It is not a rename. The loop borrowed and swapped in rounds
+   * and came to rest on the LTV cap; this borrows **once**, buys collateral
+   * **once**, and lands where the multiple puts it.
    *
-   * Two properties matter to the screen that calls it. `loops` is a **ceiling**:
-   * the run stops early when borrow headroom converges to zero or the desk's $CB
-   * runs out, and `PositionLooped` reports how many iterations actually
-   * happened. And the trailing borrow is never swapped — it is transferred out
-   * exactly as a plain borrow would be, so the visitor ends holding some $CB.
+   * `leverageBps` is the whole of the request: 20_000 is 2x, 45_000 is the
+   * contract's ceiling of 4.5x, and the position ends up holding `L` seeds of
+   * collateral against a debt worth `L - 1` of them. So the resting ratio is
+   * `(L - 1) / L` — 2x → 50%, 3x → 66.67%, 4x → 75%, 4.5x → 77.78% — and not
+   * MAX_LTV, which is what the old loop always converged to.
    *
-   * Slippage is deliberately not a parameter: each swap's floor comes from the
-   * same TWAP ticks that sized the borrow, times `BPS - maxSlippageBps`.
+   * Nothing is handed back. The loop transferred its trailing borrow out and the
+   * visitor finished holding some $CB; here every borrowed token is spent buying
+   * collateral, which the contract's own note calls "the entire point". A screen
+   * that still shows a "$CB handed back" line is describing the old function.
+   *
+   * Slippage is deliberately not a parameter: `minOut` comes from the same TWAP
+   * ticks that sized the borrow, times `BPS - maxSlippageBps`. The debt is fixed
+   * before the swap and the collateral received is what varies, so a bad fill is
+   * worn by the position — and `_openPosition` then re-reads the oracle and
+   * reverts `LtvTooHigh` if the fill was bad enough to break the target, which
+   * unwinds the swap and the seed pull with it.
    */
   {
     type: "function",
-    name: "openPositionLoop",
+    name: "openLeveragedPosition",
     stateMutability: "nonpayable",
     inputs: [
       { name: "cToken", type: "address" },
       { name: "collateralAmount", type: "uint256" },
-      { name: "targetLtvBps", type: "uint256" },
-      { name: "loops", type: "uint256" },
+      { name: "leverageBps", type: "uint256" },
     ],
     outputs: [{ name: "positionId", type: "uint256" }],
+  },
+  /* The bounds on that multiple, read rather than written down — the UI draws a
+     slider between them, and a slider whose ends disagree with the contract is a
+     control that offers a revert. 10_001 and 45_000 on this deployment. */
+  {
+    type: "function",
+    name: "MIN_LEVERAGE_BPS",
+    stateMutability: "view",
+    inputs: [],
+    outputs: [{ type: "uint256" }],
+  },
+  {
+    type: "function",
+    name: "MAX_LEVERAGE_BPS",
+    stateMutability: "view",
+    inputs: [],
+    outputs: [{ type: "uint256" }],
+  },
+  /* How far below the TWAP the contract lets its own swaps fill. Not a setting
+     this site can pass — it is read because it is the difference between the
+     multiple asked for and the worst multiple that can come back, and because
+     above 357 it starts putting the top of the leverage range out of reach.
+     Live value on this deployment is 1000. */
+  {
+    type: "function",
+    name: "maxSlippageBps",
+    stateMutability: "view",
+    inputs: [],
+    outputs: [{ type: "uint256" }],
+  },
+  /**
+   * The concentration limit: 2_000, so one position's **total** debt may never
+   * exceed 20% of the $CB the contract holds at the moment it borrows.
+   *
+   * Read rather than written down, like the leverage bounds, because it is a
+   * number the screen sizes a Max button from and a constant here would be a
+   * number that can silently stop being true.
+   *
+   * Three properties the UI has to respect, all from the contract's own note.
+   * It is measured on the **total**, not on the borrow — topping up a loan is
+   * checked as `existing debt + this borrow`, so the room on an open position is
+   * the cap minus what it already owes. It is measured against the balance
+   * **before** the $CB leaves, which is what makes it self-tightening: every
+   * loan shrinks the inventory the next one is measured against. And it binds
+   * **only at borrow time** — a position whose debt later exceeds 20% of a
+   * drained inventory is untouched and every exit stays open, so nothing here
+   * belongs anywhere near repay, add, withdraw or close.
+   */
+  {
+    type: "function",
+    name: "MAX_POSITION_DEBT_BPS",
+    stateMutability: "view",
+    inputs: [],
+    outputs: [{ type: "uint256" }],
   },
   {
     type: "function",
@@ -183,7 +244,7 @@ export const lendingAbi = [
   /**
    * Close a position by selling its own collateral for exactly the $CB it owes.
    *
-   * The exit for a levered loan. Someone who looped one coin into five times the
+   * The exit for a levered loan. Someone who levered one coin into 4.5 times the
    * exposure owes $CB they have never held, and until this existed their only
    * ways out were to buy the debt on the market or let a liquidator take the
    * collateral *and* the ~10% above the debt. This sells only as much collateral
@@ -234,8 +295,13 @@ export const lendingAbi = [
   { type: "error", name: "NotPositionOwner", inputs: [] },
   { type: "error", name: "DustAmount", inputs: [] },
   { type: "error", name: "LtvTooHigh", inputs: [{ name: "ltvBps", type: "uint256" }] },
-  // Raised by `openPositionLoop` for a target of 0 or one above MAX_LTV_BPS.
-  { type: "error", name: "TargetLtvOutOfBounds", inputs: [{ name: "bps", type: "uint256" }] },
+  /* Raised by `openLeveragedPosition` for a multiple outside 10_001…45_000.
+     It replaces `TargetLtvOutOfBounds`, which belonged to the loop and cannot
+     be reverted by anything on this implementation. Kept decodable rather than
+     guarded against in the UI: the slider is drawn from the contract's own
+     bounds, so reaching this means those bounds moved under us, and the right
+     answer to that is the contract's sentence and not a stale clamp. */
+  { type: "error", name: "LeverageOutOfBounds", inputs: [{ name: "bps", type: "uint256" }] },
   { type: "error", name: "NotLiquidatable", inputs: [{ name: "ltvBps", type: "uint256" }] },
   {
     type: "error",
@@ -243,6 +309,27 @@ export const lendingAbi = [
     inputs: [
       { name: "requested", type: "uint256" },
       { name: "available", type: "uint256" },
+    ],
+  },
+  /**
+   * The 20% concentration limit, refused — see `MAX_POSITION_DEBT_BPS`.
+   *
+   * `newDebt` is what the position's debt *would* become, not the amount asked
+   * for, and `cap` is 20% of the inventory as it stood at that block. Both are
+   * $CB amounts, so saying them needs the decimals — which is why the sentence
+   * with figures in it lives in `describeBorrowError` beside the reads that know
+   * them, and `describeError` carries only the wordless version.
+   *
+   * Checked after `InsufficientCBLiquidity` in the contract, deliberately: a
+   * request bigger than the whole inventory also breaks 20% of it, and "the desk
+   * is dry" is the more useful of the two answers.
+   */
+  {
+    type: "error",
+    name: "PositionDebtCapExceeded",
+    inputs: [
+      { name: "newDebt", type: "uint256" },
+      { name: "cap", type: "uint256" },
     ],
   },
   /**

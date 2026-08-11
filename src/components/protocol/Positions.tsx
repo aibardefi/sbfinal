@@ -7,6 +7,7 @@ import { UI_MAX_LTV, dropToLiquidation, riskLabel, riskOf, riskTone } from "@/li
 import {
   borrowForLtv,
   collateralForLtv,
+  describeBorrowError,
   describeCloseError,
   exactAmount,
   formatAmount,
@@ -55,12 +56,12 @@ type Action = "repay" | "add" | "withdraw" | "borrow" | "close";
    are in the middle. Repay is last because it is the default and the eye lands
    on the selected one.
 
-   There is deliberately no Loop here. Levering happens in one transaction now,
-   through `openPositionLoop` on the lending contract, and that call opens a new
-   position rather than growing an existing one — so the only honest version of a
-   Loop tab on this sheet was the multi-transaction sequence it replaced. To
-   lever an open loan, borrow against it here and open a levered one from the
-   borrow screen.
+   There is deliberately no Loop or Lever tab here. Levering happens in one
+   transaction, through `openLeveragedPosition` on the lending contract, and that
+   call opens a new position rather than growing an existing one — so the only
+   honest version of such a tab on this sheet was the multi-transaction sequence
+   it replaced. To lever an open loan, borrow against it here and open a levered
+   one from the borrow screen.
 
    Close is last because it is the end of the loan rather than a change to it,
    and it is the only tab that takes no amount — it is all-or-nothing by
@@ -336,6 +337,19 @@ function Manage({
     wallet.account
   );
 
+  /**
+   * How much more this position may owe before it hits the concentration limit.
+   *
+   * The cap is on the position's **total** debt, so the room here is the cap
+   * minus what it already owes — not the cap itself. A loan already at or past
+   * it has no room at all, which is a real state: every borrow shrinks the
+   * inventory the next one is measured against, so a position can sit above 20%
+   * of a smaller pot than the one it was opened from. Nothing about that is
+   * dangerous; it simply cannot borrow more, and every exit stays open.
+   */
+  const capHeadroom =
+    market.positionDebtCap > position.debtCB ? market.positionDebtCap - position.debtCB : 0n;
+
   const max =
     action === "repay"
       ? // Clamped to the wallet, not just the debt: the contract clamps an
@@ -348,7 +362,16 @@ function Manage({
         ? walletBalance
         : action === "withdraw"
           ? position.collateralAmount
-          : undefined;
+          : action === "borrow"
+            ? /* The desk's two limits, whichever binds first. The ratio is the
+                 third and is handled by the ruler's own `UI_MAX_LTV` bound, so
+                 this is only what the inventory allows. Borrow used to offer no
+                 Max at all; it needs one now, because the limit it would hit is
+                 no longer visible anywhere on this sheet. */
+              capHeadroom < market.available
+              ? capHeadroom
+              : market.available
+            : undefined;
 
   const value = parseAmount(amount, decimals);
 
@@ -380,6 +403,15 @@ function Manage({
 
   const busy = state.phase === "signing" || state.phase === "pending";
   const overCap = (action === "withdraw" || action === "borrow") && ltvNext > UI_MAX_LTV;
+  /* Typed past the desk's limit. The percentage buttons and the ruler are both
+     clamped to `max`, so this can only be reached by typing — which is exactly
+     why it needs saying rather than silently clamping the field under the
+     visitor's cursor. */
+  const overDeskCap = action === "borrow" && value > capHeadroom;
+  /* Nothing left to borrow at all. Distinct from the ratio being maxed out: the
+     collateral may be perfectly healthy and the refusal comes from the size of
+     the desk, so the ruler is locked and the note says which. */
+  const noRoomToBorrow = action === "borrow" && capHeadroom === 0n;
 
   // --- the ruler, backwards --------------------------------------------------
 
@@ -464,7 +496,7 @@ function Manage({
      ratio to move. A control that computes zero everywhere reads as broken
      rather than as refused, so it goes back to being the picture it is on the
      rows and the note underneath says why. */
-  const rulerLocked = rulerMax - rulerMin < 0.5;
+  const rulerLocked = rulerMax - rulerMin < 0.5 || noRoomToBorrow;
 
   const submit = async () => {
     if (!wallet.walletClient || !wallet.account || !coin || value <= 0n) return;
@@ -486,6 +518,11 @@ function Manage({
         });
         return client.writeContract(request);
       },
+      /* Only `borrowCB` can hit the concentration limit, but the override is
+         harmless on the other three — `describeBorrowError` ends in
+         `describeError`, so every other revert reads exactly as before and a
+         closed wallet prompt still returns undefined. */
+      describe: (e) => describeBorrowError(e, cbDecimals, BORROWED),
     });
 
     let steps: Step[] = [];
@@ -669,17 +706,24 @@ function Manage({
           </div>
         </dl>
 
-        <p className={s.note} data-tone={closes ? "safe" : overCap ? "danger" : "calm"}>
+        <p
+          className={s.note}
+          data-tone={closes ? "safe" : overCap || overDeskCap || noRoomToBorrow ? "danger" : "calm"}
+        >
           {/* "That would leave" is the wrong tense for a loan that is already
               there and has had nothing typed into it. Same fact, said about the
               position rather than about a move nobody has made. */}
-          {rulerLocked && value <= 0n
-            ? ltvNow <= 0
-              ? `${BORROWED} cannot be priced right now, so there is no ratio to drag. Type an amount instead — the contract checks it either way.`
-              : `This loan is already at ${ltvNow.toFixed(1)}%, past the ${UI_MAX_LTV}% limit, so there is nothing to drag here. Repay or add collateral and it comes back.`
-            : overCap
-              ? `That would leave the position at ${ltvNext.toFixed(1)}%, over the ${UI_MAX_LTV}% limit. The contract will refuse it.`
-              : explain}
+          {noRoomToBorrow
+            ? `This loan already owes ${formatAmount(position.debtCB, cbDecimals)} ${BORROWED}, and one position may owe at most ${formatAmount(market.positionDebtCap, cbDecimals)} — ${market.positionDebtCapBps / 100}% of what the desk holds. It cannot borrow more until the desk has more to lend. Repaying, adding collateral and closing are unaffected.`
+            : rulerLocked && value <= 0n
+              ? ltvNow <= 0
+                ? `${BORROWED} cannot be priced right now, so there is no ratio to drag. Type an amount instead — the contract checks it either way.`
+                : `This loan is already at ${ltvNow.toFixed(1)}%, past the ${UI_MAX_LTV}% limit, so there is nothing to drag here. Repay or add collateral and it comes back.`
+              : overCap
+                ? `That would leave the position at ${ltvNext.toFixed(1)}%, over the ${UI_MAX_LTV}% limit. The contract will refuse it.`
+                : overDeskCap
+                  ? `That would take this loan's debt to ${formatAmount(nextDebt, cbDecimals)} ${BORROWED}, over the ${formatAmount(market.positionDebtCap, cbDecimals)} one position may owe. The limit is on the total, not on this borrow — it can take ${formatAmount(capHeadroom, cbDecimals)} more.`
+                  : explain}
         </p>
       </div>
 

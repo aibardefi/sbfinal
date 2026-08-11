@@ -2,10 +2,10 @@
  * What a CB → collateral trip costs, in pool fees.
  *
  * This site does not swap. `links.ts` sends people to app.uniswap.org to trade,
- * and the leverage loop's swaps happen inside `CBLending.openPositionLoop`, on a
- * path the contract builds and a floor the contract derives from its own TWAP
- * ticks. What is left here is the one thing the *forecast* needs and cannot get
- * anywhere else: how much of each round the pools take.
+ * and the levered open's buy happens inside `CBLending.openLeveragedPosition`,
+ * on a path the contract builds and a floor the contract derives from its own
+ * TWAP ticks. What is left here is the one thing the *forecast* needs and cannot
+ * get anywhere else: how much of that buy the pools take.
  *
  * **Both hops, because the path is two hops.** There is no CB/collateral pool on
  * this chain — every memecoin here is paired against WETH, which is also why the
@@ -29,8 +29,14 @@ const poolAbi = [
  * How much of a swap the pools keep, in basis points, for one CB → collateral
  * trip. Two hops, so two fees, and they compound rather than add — 199 bps for
  * two 1% pools, not 200.
+ *
+ * Named for a trip and not a round trip, which is what it was called while the
+ * old loop went round: `openLeveragedPosition` buys once and never sells back,
+ * so this is charged `(L - 1)` times over the whole position rather than once
+ * per round. The arithmetic is unchanged; the name was describing a function
+ * that no longer exists.
  */
-export const roundTripFeeBps = (cbFee: number, collFee: number) =>
+export const swapCostBps = (cbFee: number, collFee: number) =>
   10_000 - Math.round(((1 - cbFee / 1_000_000) * (1 - collFee / 1_000_000)) * 10_000);
 
 /** The fee tiers for one CB → collateral trip, both read from the chain. */

@@ -83,14 +83,27 @@ export const DEPLOYMENT = {
  * Reference only. Never call this — see the note at the top of the file.
  *
  * Read back off the proxy's EIP-1967 slot rather than copied from a deploy log,
- * which is the only way this value is worth having: the previous one here
+ * which is the only way this value is worth having: an earlier entry here
  * (`0x914c1a84…`) had been left behind by an upgrade and pointed at a contract
- * that no longer backs anything. This one carries `closeUsingCollateral` —
- * checked by looking for its selector `f648f20e` in the deployed bytecode, since
- * a proxy will happily accept a call to a function its implementation does not
- * have and revert with nothing to read.
+ * that no longer backs anything.
+ *
+ * Re-read at block 33773503, because it had gone stale again — `0x150146df…`
+ * was the implementation this file recorded and is not the one the proxy points
+ * at now. What changed with it is not a bugfix: `openPositionLoop` (`eebd7612`)
+ * is **gone** from the code, and `openLeveragedPosition` (`cdfcbbf7`) is there
+ * in its place, along with `LeverageOutOfBounds`. `closeUsingCollateral`
+ * (`f648f20e`) survives. All four checked by looking for the selector in the
+ * deployed bytecode, since a proxy will happily accept a call to a function its
+ * implementation does not have and revert with nothing to read — which is
+ * exactly what the levered open would have done had `src/lib/loop.ts` been left
+ * pointed at the old one.
+ *
+ * Nothing reads this constant at runtime. `leverageSupport()` in `loop.ts`
+ * resolves the slot itself for that reason: an address written down here is a
+ * fact about the day it was written, and the capability behind it is a fact
+ * about now.
  */
-export const IMPLEMENTATION = "0x150146df970ac98BC7Ce573EF47bB07C07F3F6AA" as Address;
+export const IMPLEMENTATION = "0x17237d846aa325bf30cd5a44c833272b8cf72cfb" as Address;
 
 export const publicClient = createPublicClient({
   chain: robinhoodChain,

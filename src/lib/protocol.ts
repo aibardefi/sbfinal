@@ -60,6 +60,35 @@ export type Market = {
   /** What one whole $CB is worth in WETH wei. */
   cbUnitWeth: bigint;
   available: bigint;
+  /**
+   * The most any ONE position may owe: `MAX_POSITION_DEBT_BPS` of `available`.
+   *
+   * A limit on the position's **total** debt and not on a single borrow, so the
+   * room left on an open loan is this minus what it already owes. Computed here
+   * once, in `bigint`, by the same rounding the contract uses — `FullMath.mulDiv`
+   * truncates and so does integer division, so this lands on the contract's
+   * figure rather than a rounding above it.
+   *
+   * It moves with the inventory in both directions: a donation raises it for
+   * everybody, and every loan that opens lowers it for the next one. That is why
+   * it is refreshed on the market poll rather than read once.
+   */
+  positionDebtCap: bigint;
+  /** The limit as basis points, for saying "20%" without hardcoding 20. */
+  positionDebtCapBps: number;
+  /**
+   * Why $CB has no price, when the reason is the pool having gone quiet — the
+   * contract's own two figures out of `DegradedOracle`.
+   *
+   * Kept rather than discarded because the sentence built without them sent
+   * somebody to trade the pool three times to fix it, and no amount of trading
+   * of that size ever could: a V3 pool records an observation only when a swap
+   * moves the price out of its current tick, so a small trade satisfies the
+   * words "it needs a recent trade" and changes nothing the oracle can see.
+   * Saying the age, the limit and that condition is the difference between a
+   * message someone can act on and one that costs them gas.
+   */
+  cbPriceGap?: { age: number; max: number };
   paused: boolean;
   collateral: CollateralToken[];
 };
@@ -95,7 +124,7 @@ async function readMetadata(address: Address) {
 }
 
 export async function loadMarket(): Promise<Market> {
-  const [tokens, available, paused, rawCbDecimals, cbSymbol] = await Promise.all([
+  const [tokens, available, paused, rawCbDecimals, cbSymbol, rawCapBps] = await Promise.all([
     publicClient.readContract({ ...lending, functionName: "collateralTokens" }),
     publicClient.readContract({ ...lending, functionName: "availableCB" }),
     publicClient.readContract({ ...lending, functionName: "paused" }),
@@ -103,8 +132,18 @@ export async function loadMarket(): Promise<Market> {
     publicClient
       .readContract({ address: DEPLOYMENT.cb, abi: erc20Abi, functionName: "symbol" })
       .catch(() => "???"),
+    /* An implementation without this constant is one without the cap, so the
+       fallback is "no limit" rather than a guess at one — 10_000 bps of the
+       inventory is exactly the liquidity check that was already there. */
+    publicClient
+      .readContract({ ...lending, functionName: "MAX_POSITION_DEBT_BPS" })
+      .catch(() => 10_000n),
   ]);
   const cbDecimals = Number(rawCbDecimals);
+  const positionDebtCapBps = Number(rawCapBps);
+  // Truncating division, matching the contract's `FullMath.mulDiv` — the
+  // stricter side, so a Max computed from it is one the contract accepts.
+  const positionDebtCap = (available * rawCapBps) / 10_000n;
 
   /**
    * Zero when $CB cannot be priced, rather than an exception that takes the
@@ -124,9 +163,13 @@ export async function loadMarket(): Promise<Market> {
    * as wrong. What must not happen is a page that says nothing at all because
    * one of its numbers is temporarily unavailable.
    */
+  let cbPriceGap: Market["cbPriceGap"];
   const cbUnitWeth = await publicClient
     .readContract({ ...lending, functionName: "quoteCBInWeth", args: [unit(cbDecimals)] })
-    .catch(() => 0n);
+    .catch((e) => {
+      cbPriceGap = oracleGap(e);
+      return 0n;
+    });
 
   const collateral = (
     await Promise.all(
@@ -172,7 +215,35 @@ export async function loadMarket(): Promise<Market> {
     )
   ).sort((a, b) => rosterIndex(a.symbol) - rosterIndex(b.symbol));
 
-  return { cbDecimals, cbSymbol, cbUnitWeth, available, paused, collateral };
+  return {
+    cbDecimals,
+    cbSymbol,
+    cbUnitWeth,
+    available,
+    positionDebtCap,
+    positionDebtCapBps,
+    cbPriceGap,
+    paused,
+    collateral,
+  };
+}
+
+/**
+ * The two figures out of a `DegradedOracle` revert: how old the pool's newest
+ * observation is, and the oldest the contract will accept.
+ *
+ * `undefined` for anything else, including `StaleOracle` — that one means the
+ * pool's history does not span the window at all, which is a different fault
+ * with a different remedy (`increaseObservationCardinalityNext`, not a trade)
+ * and must not be described as a quiet pool.
+ */
+function oracleGap(e: unknown): { age: number; max: number } | undefined {
+  if (!(e instanceof BaseError)) return undefined;
+  const revert = e.walk((err) => err instanceof ContractFunctionRevertedError);
+  if (!(revert instanceof ContractFunctionRevertedError)) return undefined;
+  if (revert.data?.errorName !== "DegradedOracle") return undefined;
+  const [age, max] = (revert.data.args ?? []) as readonly unknown[];
+  return { age: Number(age ?? 0), max: Number(max ?? 0) };
 }
 
 /**
@@ -528,6 +599,36 @@ export function describeCloseError(
   return describeError(e);
 }
 
+/**
+ * A refused borrow, said properly.
+ *
+ * Sits beside `describeError` for the same reason `describeCloseError` does: the
+ * sentence needs figures a generic formatter cannot know — the $CB decimals,
+ * which are read off the chain rather than assumed. Both amounts come out of the
+ * revert, so this reports the contract's own numbers at the block it refused on,
+ * not the ones the page happened to be showing.
+ *
+ * `newDebt` is what the position's debt would have become, which is the amount
+ * asked for *plus anything already owed* on a top-up. Saying that explicitly
+ * matters: somebody borrowing 10 against a loan already at the cap is told about
+ * the total, and a message quoting only the 10 would look like nonsense.
+ */
+export function describeBorrowError(
+  e: unknown,
+  cbDecimals: number,
+  cbSymbol: string
+): string | undefined {
+  if (e instanceof BaseError) {
+    const revert = e.walk((err) => err instanceof ContractFunctionRevertedError);
+    if (revert instanceof ContractFunctionRevertedError && revert.data?.errorName === "PositionDebtCapExceeded") {
+      const [newDebt, cap] = (revert.data.args ?? []) as readonly unknown[];
+      if (typeof newDebt === "bigint" && typeof cap === "bigint")
+        return `One loan may owe at most ${formatAmount(cap, cbDecimals)} ${cbSymbol} — a share of what the desk holds — and this would put it at ${formatAmount(newDebt, cbDecimals)} ${cbSymbol}. Borrow less, or open a second position for the rest.`;
+    }
+  }
+  return describeError(e);
+}
+
 // ---------------------------------------------------------------------------
 // Reverts, as sentences
 // ---------------------------------------------------------------------------
@@ -554,6 +655,13 @@ export function describeError(e: unknown): string | undefined {
         }
         case "InsufficientCBLiquidity":
           return "The desk does not have that much $CB left to lend right now.";
+        /* The numbered version lives in `describeBorrowError`, which knows the
+           $CB decimals. This is the fallback for any path that reaches the
+           generic formatter — worth carrying, because a bare error name is not
+           a sentence, and this one refuses a borrow that looks perfectly sized
+           against the inventory figure on screen. */
+        case "PositionDebtCapExceeded":
+          return "One loan may only owe a share of the desk's $CB, and this would be over it. Borrow less, or split it across more than one position.";
         case "CollateralDisabled":
           return "That coin is not accepted for new loans at the moment. Repaying and adding collateral still work.";
         case "DustAmount":
@@ -570,16 +678,29 @@ export function describeError(e: unknown): string | undefined {
         case "InvalidPool":
         case "InvalidToken":
           return "The contract will not price that token.";
+        /* The leverage slider is drawn from MIN_LEVERAGE_BPS and
+           MAX_LEVERAGE_BPS read off the chain, so reaching this means those
+           bounds moved after the panel opened. The figures are the contract's
+           own, said as multiples because that is what the visitor picked. */
+        case "LeverageOutOfBounds": {
+          const bps = Number(args[0] ?? 0);
+          return `${(bps / 10_000).toFixed(2)}x is outside the leverage this contract accepts. Reload the page to pick up its current limits.`;
+        }
         /* Not a fault in the request, and not something the visitor can fix by
            changing an amount — so it says what is actually wrong and what ends
            it. A V3 pool writes an observation only when it trades, and
            `consult` refuses a newest observation older than a quarter of the
            TWAP window, so an hour of quiet is enough to stop every borrow on
            the site while nothing is misconfigured. */
+        /* "The moment somebody trades in it" is what this used to end with, and
+           it is not true — it sent somebody to swap the pool three times while
+           the oracle went on seeing nothing, because none of the three moved the
+           price out of its tick. The condition is a price-moving trade, and the
+           sentence now says so. */
         case "DegradedOracle": {
           const age = Number(args[0] ?? 0);
           const max = Number(args[1] ?? 0);
-          return `The price feed has gone quiet — that pool's last trade was ${Math.round(age / 60)} minutes ago and the contract accepts at most ${Math.round(max / 60)}. It clears itself the moment somebody trades in it.`;
+          return `The price feed has gone quiet — that pool last moved ${Math.round(age / 60)} minutes ago and the contract accepts at most ${Math.round(max / 60)}. It clears when a trade actually moves the price; one too small to shift it records nothing.`;
         }
         case "StaleOracle":
           return "That pool does not have enough price history yet for the averaging window the contract uses.";
