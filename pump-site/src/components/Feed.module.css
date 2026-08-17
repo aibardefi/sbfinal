@@ -1,25 +1,34 @@
-.list {
+.grid {
   display: grid;
   gap: 12px;
+  /* Four across on a desktop, two on a phone, and nothing hard-coded in
+     between: the tiles are square, so the column count is what decides how big
+     the art is. */
+  grid-template-columns: repeat(auto-fill, minmax(180px, 1fr));
 }
 
 .card {
-  display: flex;
-  gap: 14px;
+  position: relative;
   background: var(--card);
   border: 1px solid var(--line);
   border-radius: var(--radius);
-  padding: 14px;
+  overflow: hidden;
+}
+
+.card:hover {
+  border-color: var(--line-2);
+}
+
+.hit {
+  display: block;
+  text-decoration: none;
+  color: inherit;
 }
 
 .art {
-  flex: 0 0 auto;
-  width: 76px;
-  height: 76px;
-  border-radius: var(--radius-sm);
-  overflow: hidden;
-  background: var(--ink-2);
-  border: 1px solid var(--line);
+  position: relative;
+  aspect-ratio: 1 / 1;
+  background: var(--card-2);
   display: grid;
   place-items: center;
 }
@@ -33,113 +42,108 @@
 
 .initial {
   font-weight: 700;
-  color: var(--faint);
+  font-size: 26px;
   letter-spacing: 0.04em;
+  color: #3a3a3a;
+}
+
+/* The badges sit on the art, which is a photograph of unknown brightness — so
+   they carry their own dark plate rather than trusting the picture behind. */
+.age,
+.closed,
+.handle,
+.lev {
+  position: absolute;
+  top: 8px;
+  font-size: 11.5px;
+  line-height: 1;
+  padding: 5px 8px;
+  border-radius: 999px;
+  background: rgb(0 0 0 / 62%);
+  color: #e8e8e8;
+  backdrop-filter: blur(6px);
+  white-space: nowrap;
+}
+
+.age {
+  left: 8px;
+}
+
+.closed {
+  right: 8px;
+  color: var(--muted);
+}
+
+.handle {
+  right: 8px;
+  z-index: 1;
+  text-decoration: none;
+  max-width: 55%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.handle:hover {
+  color: #fff;
 }
 
 .body {
-  min-width: 0;
-  flex: 1 1 auto;
-}
-
-.head {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 10px;
+  padding: 11px 12px 13px;
 }
 
 .name {
-  font-size: 16px;
-  min-width: 0;
+  font-size: 15px;
+  font-weight: 600;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
 }
 
+.line {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  margin-top: 5px;
+  font-size: 13px;
+  min-width: 0;
+}
+
 .ticker {
   color: var(--accent);
   font-weight: 600;
-  margin-left: 6px;
-}
-
-.badge {
-  flex: 0 0 auto;
-  font-size: 12px;
-  border: 1px solid var(--line-2);
-  border-radius: 999px;
-  padding: 3px 9px;
-  color: var(--muted);
-}
-
-.live {
-  color: var(--accent);
-  border-color: color-mix(in srgb, var(--accent) 45%, transparent);
-}
-
-.desc {
-  margin: 6px 0 0;
-  color: var(--muted);
-  font-size: 13.5px;
-  /* Two lines, then stop: a card with a 400-character blurb pushes every other
-     launch off the screen. */
-  display: -webkit-box;
-  -webkit-line-clamp: 2;
-  -webkit-box-orient: vertical;
   overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
-.stats {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 6px 20px;
-  margin: 10px 0 0;
-}
-
-.stats dt {
-  font-size: 11px;
-  letter-spacing: 0.07em;
-  text-transform: uppercase;
-  color: var(--faint);
-}
-
-.stats dd {
-  margin: 2px 0 0;
-  font-size: 14px;
-}
-
-.links {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: 14px;
-  margin-top: 10px;
-  font-size: 13px;
-}
-
-.links a {
+.buy {
   color: var(--muted);
-  text-decoration: none;
-  border-bottom: 1px solid var(--line-2);
-}
-
-.links a:hover {
-  color: var(--text);
-  border-color: var(--accent);
-}
-
-.when {
-  color: var(--faint);
   margin-left: auto;
+  white-space: nowrap;
+  /* Never squeezed: it is the only figure on the card that came off the
+     chain, and an ellipsis in the middle of an amount is worse than no
+     amount at all. */
+  flex: 0 0 auto;
+}
+
+.lev {
+  top: auto;
+  bottom: 8px;
+  left: 8px;
+  color: var(--accent);
+}
+
+/* A placeholder tile while the log scan runs. Same shape as the real one, so
+   the grid does not jump when the answers land. */
+.skeleton {
+  aspect-ratio: 1 / 1.28;
+  background: linear-gradient(var(--card-2), var(--card));
+  border-style: dashed;
 }
 
 @media (max-width: 520px) {
-  .art {
-    width: 56px;
-    height: 56px;
-  }
-
-  .when {
-    margin-left: 0;
+  .grid {
+    grid-template-columns: repeat(auto-fill, minmax(150px, 1fr));
+    gap: 10px;
   }
 }

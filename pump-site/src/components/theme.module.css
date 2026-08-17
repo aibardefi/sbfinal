@@ -1,83 +1,53 @@
 /* --------------------------------------------------------------------------
-   The borrow screen's palette.
+   The tokens the copied components speak in.
 
-   Lifted verbatim from the approved design (the ten-screen preview), including
-   the ground. That ground is `#efece5` — the same cream as `--ground` in
-   globals.css — so the app sits on the identical surface as the eight story
-   screens and there is no seam where one ends and the next begins. The violet
-   is the *card*, not the screen.
+   `Modal` portals to `<body>`, and it has to: a dialog rendered inside the page
+   would inherit whatever the page does to it. At body level the palette on
+   `:root` does reach it — but the class is kept because the modal must be able
+   to declare a *different* value for a token, and one already differs: the
+   veil, which dims the page behind the dialog.
 
-   It cannot live only on the section. The popups portal to `<body>` — they have
-   to, because `<html>` is a scroll-snap container and a dialog rendered inside a
-   snap target scrolls away with it — and at body level none of these names are
-   declared, so every `var(--p1-*)` resolves to nothing. The result is a modal
-   with no background at all: the card behind it shows straight through and two
-   sets of text overlap. It looks like a rendering bug and it is a scoping one.
+   The values below are this site's palette, not the borrow screen's. The
+   components were copied verbatim on purpose — they carry fixes paid for on
+   real phones — and this file is the one place their colours are decided, which
+   is why it is the only copied file that was rewritten rather than kept. The
+   cyan those components arrived wearing was the lending site's accent, and it
+   turned this site's leverage slider a colour that appears nowhere else here.
 
-   So the tokens are a class, and both the section and the portal root wear it.
-
-   Still deliberately not on `:root`. The names are page-1-only, so nothing else
-   would break — but a theme that lives on `:root` is a theme the next person
-   will reach for from another screen, and these eight are hand-coloured cream
-   with no dark variant. Keeping it a class keeps the boundary visible.
+   `data-p1-theme` is still honoured because `Modal` sets it. There is one
+   theme on this site, so both blocks say the same thing.
    -------------------------------------------------------------------------- */
 
-.tokens {
-  --p1-ground: #efece5;
-  --p1-paper: #f7f3fd;
-  --p1-sunk: #e9dffb;
-  --p1-ink: #1e1435;
-  --p1-dim: #4b3b6b;
-  --p1-head: #1e1435;
-  --p1-head-dim: #3b2c58;
-  --p1-display: #052b1f;
-  --p1-accent: #4dffbc;
-  --p1-on-accent: #052b1f;
-  --p1-token: #052b1f;
-
-  /* Health is separate from the accent on purpose: mint and cyan are both clear
-     of the amber/red band, so a status can never be mistaken for a button. */
-  --p1-warn: #b35c00;
-  --p1-danger: #a51f12;
-
-  /* The scrim over the page while a popup is open. Declared here rather than
-     mixed at the point of use so the dark theme can give it its own value —
-     dimming a dark ground with more of itself does nothing. */
-  --p1-veil: color-mix(in srgb, #1e1435 62%, transparent);
-
-  /* The second accent. Light theme has none — the design's own choice, so the
-     one word the headline is about takes the display colour and nothing shouts
-     over the mint. Dark theme gives it the orange below. */
-  --p1-accent2: var(--p1-display);
-
-  /* Hairlines: table rules and the quiet variant of the risk bar. Mixed from
-     the ink so it follows the theme rather than being two hard-coded greys. */
-  --p1-line: color-mix(in srgb, var(--p1-ink) 12%, transparent);
-
-  /* Two radii, from the prototype: --p1-r on controls and fields, --p1-r-lg on
-     the card and the popups. Named rather than repeated so the two do not drift
-     into four. */
-  --p1-r: 0.7rem;
-  --p1-r-lg: 1rem;
-}
-
+.tokens,
 .tokens[data-p1-theme="dark"] {
-  --p1-ground: #0d1117;
-  --p1-paper: #161d26;
-  --p1-sunk: #111821;
-  --p1-ink: #e6f9ff;
-  --p1-dim: #8aa5b3;
-  --p1-head: #e6f9ff;
-  --p1-head-dim: #8aa5b3;
-  --p1-display: #42eaff;
-  --p1-accent: #42eaff;
-  --p1-on-accent: #07222b;
-  --p1-token: #ff7900;
-  --p1-warn: #ff9433;
-  --p1-danger: #ff6b5a;
-  --p1-veil: color-mix(in srgb, #04070b 78%, transparent);
-  /* Here the second accent is its own colour: the orange carries the one word
-     the headline is about, against the cyan the rest of it is set in. */
-  --p1-accent2: #ff7900;
-  --p1-line: color-mix(in srgb, var(--p1-ink) 16%, transparent);
+  --p1-ground: #0a0a0a;
+  --p1-paper: #141414;
+  --p1-sunk: #1a1a1a;
+  --p1-ink: #f2f2f2;
+  --p1-dim: #8b8b8b;
+  --p1-head: #f2f2f2;
+  --p1-head-dim: #8b8b8b;
+  --p1-display: #ffb020;
+  --p1-accent: #ffb020;
+  --p1-on-accent: #1a1200;
+
+  /* No second accent here. One colour is the whole point of this palette, and
+     the art on the cards is where the colour on this site comes from. */
+  --p1-accent2: #ffb020;
+  --p1-token: #ffb020;
+
+  --p1-warn: #e8a33d;
+  --p1-danger: #ff6b5e;
+
+  /* The scrim over the page while a dialog is open. On a near-black ground,
+     dimming with more of the same does nothing visible — this is nearly opaque
+     for that reason. */
+  --p1-veil: color-mix(in srgb, #000 78%, transparent);
+
+  --p1-line: color-mix(in srgb, var(--p1-ink) 14%, transparent);
+
+  /* Two radii: --p1-r on controls and fields, --p1-r-lg on the panel. Named
+     rather than repeated so the two do not drift into four. */
+  --p1-r: 12px;
+  --p1-r-lg: 16px;
 }

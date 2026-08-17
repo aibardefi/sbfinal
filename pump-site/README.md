@@ -15,6 +15,24 @@ npm run preview    # build, then serve out/ with the real headers on :6677
 npm run check:csp  # the meta policy and public/_headers must agree
 ```
 
+## Deploying
+
+The domain `capyboost.vip` is registered on Cloudflare. Serve it from a **second
+Cloudflare Pages project** on this same repo — not the one that builds
+cykablyat.vip:
+
+| Field | Value |
+| --- | --- |
+| Root directory | `pump-site` |
+| Build command | `npm run build` |
+| Build output | `out` |
+
+`public/_headers` is then read at deploy time and becomes real response headers,
+including `frame-ancestors`, which a `<meta>` CSP cannot carry and which is the
+one that stops a signing UI being framed. Keep Cloudflare's *Browser Cache TTL*
+on **Respect Existing Headers**, or it overrides the revalidation rules in that
+file.
+
 ## The contract
 
 Proxy `0x1C522a59C6e790671BA4eB328587106033E9fc03` on Robinhood Chain (4663),

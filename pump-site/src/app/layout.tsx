@@ -1,4 +1,6 @@
 import type { Metadata, Viewport } from "next";
+import { Footer } from "@/components/Footer";
+import { Header } from "@/components/Header";
 import { Providers } from "@/components/Providers";
 import { RPC_ORIGIN } from "@/lib/rpc";
 import "./globals.css";
@@ -74,7 +76,14 @@ export default function RootLayout({ children }: Readonly<{ children: React.Reac
         <meta name="referrer" content="no-referrer" />
       </head>
       <body>
-        <Providers>{children}</Providers>
+        {/* Header and footer live here rather than in each page: the pages are
+            three separate documents in a static export, and a chrome copied
+            into each is a chrome that drifts. */}
+        <Providers>
+          <Header />
+          {children}
+          <Footer />
+        </Providers>
       </body>
     </html>
   );

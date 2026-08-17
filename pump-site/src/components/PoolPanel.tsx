@@ -54,7 +54,6 @@ export function PoolPanel() {
 
   return (
     <div className="card">
-      <h2 className={s.title}>The pool</h2>
       <p className={s.lede}>
         Deposit ETH, get CBP-LP one for one, burn it back for the same amount. No share price and no yield —
         this is a receipt, not a vault share. Every launch on this site borrows its leverage from here.

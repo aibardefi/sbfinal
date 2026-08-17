@@ -30,6 +30,8 @@ import {
 import { erc20Abi, pumpAbi } from "./abi";
 import { DEPLOYMENT, publicClient } from "./chain";
 
+export { shortAddress } from "./chain";
+
 // ----------------------------------------------------------------------
 // Shapes
 // ----------------------------------------------------------------------
@@ -224,6 +226,11 @@ export async function loadLaunches(limit = FEED_SIZE): Promise<Launch[]> {
     if (from === DEPLOYMENT.deployBlock) break;
     to = from - 1n;
   }
+
+  // The walk is newest-first already, but only because `eth_getLogs` answers in
+  // block order. That is convention rather than a promise, and the feed's whole
+  // claim is "newest first" — so sort rather than trust it.
+  found.sort((a, b) => (b.block === a.block ? Number(b.positionId - a.positionId) : Number(b.block - a.block)));
 
   return enrich(found);
 }
@@ -492,7 +499,6 @@ export function parseAmount(text: string, decimals: number): bigint | undefined 
   }
 }
 
-export const shortAddress = (address: string) => `${address.slice(0, 6)}…${address.slice(-4)}`;
 
 /** Leverage as the contract takes it: bps, clamped to its own bounds. */
 export function toLeverageBps(multiple: number, min: bigint, max: bigint): bigint {

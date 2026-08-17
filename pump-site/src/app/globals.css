@@ -1,48 +1,54 @@
 /*
  * Tokens and the handful of shared shapes.
  *
- * One palette on :root, unlike the lending site — there are no hand-coloured
+ * Near-black ground, grey cards, and exactly one colour. The art on the cards
+ * is the colour on this site — every launch brings its own — so the interface
+ * around it stays neutral and the accent is spent on one thing at a time: the
+ * launch button, the slider fill, the focused field. A second accent would
+ * compete with the pictures and with itself.
+ *
+ * One palette on :root, unlike the lending site: there are no hand-coloured
  * story screens here to repaint, this is an app from top to bottom.
  *
  * Fonts are the system stack on purpose: no webfont means no third-party host,
- * no CSP hole for one, and no flash of unstyled text on a phone that is already
- * waiting on an RPC round trip.
+ * no CSP hole for one, and no flash of unstyled text on a phone already waiting
+ * on an RPC round trip.
  */
 
 :root {
-  --ink: #0e0b08;
-  --ink-2: #17120d;
-  --card: #1d1712;
-  --line: #2e251c;
-  --line-2: #3c3025;
+  --ink: #0a0a0a;
+  --ink-2: #121212;
+  --card: #141414;
+  --card-2: #1a1a1a;
+  --line: #232323;
+  --line-2: #2e2e2e;
 
-  --text: #f4ece2;
-  --muted: #a89684;
-  --faint: #7a6a5a;
+  --text: #f2f2f2;
+  --muted: #8b8b8b;
+  --faint: #666;
 
   --accent: #ffb020;
-  --accent-ink: #2a1a02;
-  --good: #5fd48a;
+  --accent-ink: #1a1200;
+  --good: #4ec97f;
   --bad: #ff6b5e;
 
-  --radius: 14px;
-  --radius-sm: 10px;
-  --gap: 16px;
+  --radius: 16px;
+  --radius-sm: 12px;
+  --gap: 14px;
 
-  --page: 980px;
+  --page: 1100px;
 
   /*
-   * The bridge for the three components lifted from the lending site — the
-   * leverage slider, the transaction status line and the connect panel. Their
+   * The bridge for the components lifted from the lending site — the leverage
+   * slider, the transaction status line, the modal and the connect panel. Their
    * CSS is copied verbatim on purpose, because it carries fixes that were paid
    * for on real phones, and it speaks in `--p1-*`. There those tokens are
-   * declared on one scoped `.stage` so that a theme toggle cannot repaint eight
-   * hand-coloured screens; here there is nothing to protect and the palette is
-   * the page's own, so the names are simply pointed at it.
+   * declared on one scoped `.stage` so a theme toggle cannot repaint eight
+   * hand-coloured screens; here there is nothing to protect, so the names are
+   * pointed at this page's palette.
    *
-   * `Modal` declares its own copy of these, because it portals to <body> where
-   * a scoped declaration would not reach it. That is not a conflict: same
-   * names, and the modal's are the ones that win inside the modal.
+   * `Modal` declares its own copy, because it portals to <body> where a scoped
+   * declaration would not reach it. Same names, and the modal's win inside it.
    */
   --p1-paper: var(--card);
   --p1-sunk: var(--ink-2);
@@ -52,7 +58,7 @@
   --p1-on-accent: var(--accent-ink);
   --p1-warn: #e8a33d;
   --p1-danger: var(--bad);
-  --p1-veil: rgb(6 4 2 / 72%);
+  --p1-veil: rgb(0 0 0 / 76%);
 }
 
 * {
@@ -66,9 +72,7 @@ body {
 }
 
 body {
-  background:
-    radial-gradient(900px 500px at 50% -10%, #241a10 0%, transparent 70%),
-    var(--ink);
+  background: var(--ink);
   color: var(--text);
   font-family: ui-sans-serif, system-ui, -apple-system, "Segoe UI", Roboto, "Helvetica Neue", Arial,
     sans-serif;
@@ -88,7 +92,7 @@ h3 {
   margin: 0;
   line-height: 1.2;
   font-weight: 650;
-  letter-spacing: -0.01em;
+  letter-spacing: -0.015em;
 }
 
 /* Numbers line up in columns only if they are tabular; a bag of tokens next to
@@ -101,14 +105,21 @@ h3 {
 .page {
   max-width: var(--page);
   margin: 0 auto;
-  padding: 0 16px calc(48px + env(safe-area-inset-bottom));
+  padding: 0 16px calc(56px + env(safe-area-inset-bottom));
+}
+
+/* The h1 on the pages that are not the feed. The feed's own headline is the
+   hero and is styled with it. */
+.pageTitle {
+  font-size: 22px;
+  margin: 20px 0 16px;
 }
 
 .card {
   background: var(--card);
   border: 1px solid var(--line);
   border-radius: var(--radius);
-  padding: 18px;
+  padding: 20px;
 }
 
 .card + .card {
@@ -130,52 +141,58 @@ h3 {
 .label {
   display: block;
   font-size: 12px;
-  letter-spacing: 0.08em;
-  text-transform: uppercase;
-  color: var(--faint);
+  color: var(--muted);
   margin-bottom: 6px;
 }
 
+/* A field is a filled block with the label inside it, the way the launch forms
+   this is modelled on do it — one shape per input instead of a label floating
+   above a box. */
 .input,
 .textarea {
   width: 100%;
-  background: var(--ink-2);
-  border: 1px solid var(--line);
+  background: var(--card-2);
+  border: 1px solid transparent;
   border-radius: var(--radius-sm);
   color: var(--text);
-  padding: 11px 12px;
+  padding: 12px 14px;
   font: inherit;
   outline: none;
 }
 
+.input::placeholder,
+.textarea::placeholder {
+  color: var(--faint);
+}
+
 .input:focus,
 .textarea:focus {
-  border-color: var(--accent);
+  border-color: var(--line-2);
 }
 
 .textarea {
   resize: vertical;
-  min-height: 72px;
+  min-height: 88px;
 }
 
 .btn {
   appearance: none;
   border: 1px solid var(--line-2);
-  background: var(--ink-2);
+  background: var(--card-2);
   color: var(--text);
-  border-radius: var(--radius-sm);
-  padding: 11px 16px;
+  border-radius: 999px;
+  padding: 10px 18px;
   font: inherit;
   font-weight: 600;
   cursor: pointer;
 }
 
 .btn:hover:not(:disabled) {
-  border-color: var(--accent);
+  background: var(--line);
 }
 
 .btn:disabled {
-  opacity: 0.45;
+  opacity: 0.4;
   cursor: not-allowed;
 }
 
@@ -183,15 +200,22 @@ h3 {
   background: var(--accent);
   border-color: var(--accent);
   color: var(--accent-ink);
+}
+
+.btn-primary:hover:not(:disabled) {
+  background: #ffbf47;
+}
+
+.btn-block {
   width: 100%;
-  padding: 14px 16px;
+  padding: 15px 18px;
   font-size: 16px;
+  border-radius: var(--radius-sm);
 }
 
 .btn-small {
-  padding: 6px 10px;
+  padding: 7px 13px;
   font-size: 13px;
-  font-weight: 500;
 }
 
 .row {

@@ -68,6 +68,10 @@ export const publicClient = createPublicClient({
   batch: { multicall: true },
 });
 
+/** `0x1C52…fc03`. Lives here, not in `pump.ts`, because that module is
+    `"use client"` and the footer that shows the proxy address is not. */
+export const shortAddress = (address: string) => `${address.slice(0, 6)}…${address.slice(-4)}`;
+
 export const txUrl = (hash: string) => `${EXPLORER_ORIGIN}/tx/${hash}`;
 export const addressUrl = (address: string) => `${EXPLORER_ORIGIN}/address/${address}`;
 export const tokenUrl = (address: string) => `${EXPLORER_ORIGIN}/token/${address}`;

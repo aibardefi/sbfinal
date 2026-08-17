@@ -1,76 +1,46 @@
 "use client";
 
 import { useState } from "react";
-import { BoostPanel } from "@/components/BoostPanel";
 import { Feed } from "@/components/Feed";
-import { Header } from "@/components/Header";
-import { PoolPanel } from "@/components/PoolPanel";
-import { PositionsPanel } from "@/components/PositionsPanel";
-import { DEPLOYMENT, addressUrl } from "@/lib/chain";
-import { shortAddress, useLaunches } from "@/lib/pump";
+import { LaunchModal } from "@/components/LaunchModal";
+import { useLaunches } from "@/lib/pump";
 import s from "./page.module.css";
 
-const TABS = ["Launch", "Feed", "Positions", "Pool"] as const;
-type Tab = (typeof TABS)[number];
-
 /**
- * One page, four panels.
+ * The launches, and the button that adds one.
  *
- * The feed's data is loaded here rather than inside the tab, so that launching
- * something can refresh it and so that switching tabs does not re-scan five
- * months of logs each time.
+ * There is deliberately no sort control. Ordering by anything but age would
+ * mean ranking on price, volume or holders, and this contract answers none of
+ * those — a "trending" tab here would be a number the site made up. Newest
+ * first is the one order the chain actually supports.
  */
 export default function Home() {
-  const [tab, setTab] = useState<Tab>("Launch");
+  const [open, setOpen] = useState(false);
   const launches = useLaunches();
 
   return (
-    <>
-      <Header />
-
-      <main className="page">
-        <nav className={s.tabs} aria-label="Sections">
-          {TABS.map((t) => (
-            <button
-              key={t}
-              type="button"
-              className={s.tab}
-              aria-current={t === tab ? "page" : undefined}
-              onClick={() => setTab(t)}
-            >
-              {t}
-            </button>
-          ))}
-        </nav>
-
-        {tab === "Launch" && (
-          <BoostPanel
-            onLaunched={() => {
-              void launches.refresh();
-              setTab("Feed");
-            }}
-          />
-        )}
-        {tab === "Feed" && (
-          <Feed launches={launches.data} loading={launches.loading} error={launches.error} />
-        )}
-        {tab === "Positions" && <PositionsPanel />}
-        {tab === "Pool" && <PoolPanel />}
-
-        <footer className={s.footer}>
-          <p>
-            CBPump on Robinhood Chain (4663) —{" "}
-            <a href={addressUrl(DEPLOYMENT.pump)} target="_blank" rel="noreferrer noopener">
-              {shortAddress(DEPLOYMENT.pump)}
-            </a>
-            . This site reads and signs against that contract and nothing else.
+    <main className="page">
+      <section className={s.hero}>
+        <div>
+          <h1 className={s.headline}>Launch a meme with the pool behind you.</h1>
+          <p className={s.sub}>
+            Your ETH makes the first buy. The pool&apos;s ETH buys more of it alongside you, up to 30x, in the
+            same transaction.
           </p>
-          <p className="faint">
-            No oracle, no liquidation, no deadline. The pool bears the loss when a bag closes for less than its
-            debt.
-          </p>
-        </footer>
-      </main>
-    </>
+        </div>
+        <button type="button" className="btn btn-primary" onClick={() => setOpen(true)}>
+          Launch a token
+        </button>
+      </section>
+
+      <div className={s.sectionHead}>
+        <h2 className={s.sectionTitle}>All launches</h2>
+        <span className="faint small">newest first</span>
+      </div>
+
+      <Feed launches={launches.data} loading={launches.loading} error={launches.error} />
+
+      <LaunchModal open={open} onClose={() => setOpen(false)} onLaunched={() => void launches.refresh()} />
+    </main>
   );
 }

@@ -1,0 +1,15 @@
+.foot {
+  border-top: 1px solid var(--line);
+  margin-top: 40px;
+  padding: 20px 0 calc(28px + env(safe-area-inset-bottom));
+  color: var(--muted);
+  font-size: 12.5px;
+}
+
+.foot p {
+  margin: 0 0 5px;
+}
+
+.foot a {
+  font-variant-numeric: tabular-nums;
+}
