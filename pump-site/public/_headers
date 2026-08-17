@@ -1,0 +1,50 @@
+# Response headers, read by Cloudflare Pages at deploy time.
+#
+# The <meta> policy in layout.tsx covers most of this on any host. Two rules
+# cannot be carried by a meta tag at all — frame-ancestors is one of them, and
+# it is the anti-clickjacking rule, which matters here because this site signs
+# transactions.
+#
+# A host that ignores this file (GitHub Pages does) still gets the meta policy,
+# so the site is never unprotected on whichever one is answering.
+
+/*
+  # Same policy as the meta tag, plus the directives a meta tag cannot carry.
+  #
+  # img-src allows any https host, and that is a deliberate difference from the
+  # lending site's policy. A launch's picture is a URL the creator types into
+  # the form; it lives in the launcher's token data and nowhere else, and no
+  # allowlist could be right. Either the feed shows creator-supplied art from
+  # anywhere or it shows none. Scripts, styles, fonts, frames and XHR stay
+  # locked down; a remote image can only be a picture or a 404.
+  #
+  # connect-src is the RPC origin and the WalletConnect relay, named. This file
+  # is plain text to Cloudflare — no build step touches it — so it is the one
+  # copy that cannot be derived from src/lib/rpc.ts, and `npm run check:csp`
+  # compares them. Drift here fails in the worst way available: the meta policy
+  # permits the call, this header blocks it, and only the deployed site breaks.
+  Content-Security-Policy: default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; img-src 'self' data: blob: https:; font-src 'self' https://fonts.gstatic.com; connect-src 'self' https://rpc.mainnet.chain.robinhood.com wss://*.walletconnect.org wss://*.walletconnect.com https://*.walletconnect.org https://*.walletconnect.com https://*.web3modal.org; frame-src 'self' https://*.walletconnect.org https://*.walletconnect.com; object-src 'none'; base-uri 'self'; form-action 'none'; frame-ancestors 'none'
+  # Redundant next to frame-ancestors for a current browser; here for the older
+  # ones that only understand this.
+  X-Frame-Options: DENY
+  X-Content-Type-Options: nosniff
+  Referrer-Policy: no-referrer
+  Permissions-Policy: accelerometer=(), camera=(), geolocation=(), gyroscope=(), magnetometer=(), microphone=(), payment=(), usb=()
+  Cross-Origin-Opener-Policy: same-origin
+  # Not same-origin: the feed renders images from hosts the creators chose, and
+  # same-origin here would block every one of them.
+  Cross-Origin-Resource-Policy: cross-origin
+  Strict-Transport-Security: max-age=63072000; includeSubDomains
+
+# The document must never be served stale: it carries the CSP meta tag and the
+# references to the hashed bundles, so a cached copy pins an old policy and an
+# old app on a returning visitor.
+/
+  Cache-Control: public, max-age=0, must-revalidate
+/index.html
+  Cache-Control: public, max-age=0, must-revalidate
+
+# Content-hashed by the build — a change ships a new name, so nothing here needs
+# revalidating.
+/_next/static/*
+  Cache-Control: public, max-age=31536000, immutable

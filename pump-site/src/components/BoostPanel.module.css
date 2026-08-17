@@ -1,0 +1,68 @@
+.title {
+  font-size: 22px;
+}
+
+.lede {
+  margin: 8px 0 20px;
+  color: var(--muted);
+  font-size: 14px;
+}
+
+.grid {
+  display: flex;
+  gap: 12px;
+}
+
+.half {
+  flex: 1 1 0;
+  min-width: 0;
+}
+
+.grid + .field,
+.field + .field,
+.grid + .grid,
+.field + .grid {
+  margin-top: 14px;
+}
+
+.hint {
+  margin: 6px 0 0;
+  color: var(--faint);
+  font-size: 12.5px;
+}
+
+.rule {
+  border: 0;
+  border-top: 1px solid var(--line);
+  margin: 20px 0 16px;
+}
+
+.pool {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 12px;
+  margin-top: 14px;
+  padding-top: 12px;
+  border-top: 1px solid var(--line);
+}
+
+.terms {
+  margin: 14px 0 16px;
+  color: var(--muted);
+  font-size: 13px;
+  border-left: 2px solid var(--line-2);
+  padding-left: 12px;
+}
+
+/* A phone is one column: two 160px inputs side by side is where the ticker
+   field ends up four characters wide. */
+@media (max-width: 560px) {
+  .grid {
+    display: block;
+  }
+
+  .half + .half {
+    margin-top: 14px;
+  }
+}

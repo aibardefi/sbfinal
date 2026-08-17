@@ -1,0 +1,221 @@
+/*
+ * Tokens and the handful of shared shapes.
+ *
+ * One palette on :root, unlike the lending site — there are no hand-coloured
+ * story screens here to repaint, this is an app from top to bottom.
+ *
+ * Fonts are the system stack on purpose: no webfont means no third-party host,
+ * no CSP hole for one, and no flash of unstyled text on a phone that is already
+ * waiting on an RPC round trip.
+ */
+
+:root {
+  --ink: #0e0b08;
+  --ink-2: #17120d;
+  --card: #1d1712;
+  --line: #2e251c;
+  --line-2: #3c3025;
+
+  --text: #f4ece2;
+  --muted: #a89684;
+  --faint: #7a6a5a;
+
+  --accent: #ffb020;
+  --accent-ink: #2a1a02;
+  --good: #5fd48a;
+  --bad: #ff6b5e;
+
+  --radius: 14px;
+  --radius-sm: 10px;
+  --gap: 16px;
+
+  --page: 980px;
+
+  /*
+   * The bridge for the three components lifted from the lending site — the
+   * leverage slider, the transaction status line and the connect panel. Their
+   * CSS is copied verbatim on purpose, because it carries fixes that were paid
+   * for on real phones, and it speaks in `--p1-*`. There those tokens are
+   * declared on one scoped `.stage` so that a theme toggle cannot repaint eight
+   * hand-coloured screens; here there is nothing to protect and the palette is
+   * the page's own, so the names are simply pointed at it.
+   *
+   * `Modal` declares its own copy of these, because it portals to <body> where
+   * a scoped declaration would not reach it. That is not a conflict: same
+   * names, and the modal's are the ones that win inside the modal.
+   */
+  --p1-paper: var(--card);
+  --p1-sunk: var(--ink-2);
+  --p1-ink: var(--text);
+  --p1-dim: var(--muted);
+  --p1-accent: var(--accent);
+  --p1-on-accent: var(--accent-ink);
+  --p1-warn: #e8a33d;
+  --p1-danger: var(--bad);
+  --p1-veil: rgb(6 4 2 / 72%);
+}
+
+* {
+  box-sizing: border-box;
+}
+
+html,
+body {
+  margin: 0;
+  padding: 0;
+}
+
+body {
+  background:
+    radial-gradient(900px 500px at 50% -10%, #241a10 0%, transparent 70%),
+    var(--ink);
+  color: var(--text);
+  font-family: ui-sans-serif, system-ui, -apple-system, "Segoe UI", Roboto, "Helvetica Neue", Arial,
+    sans-serif;
+  font-size: 15px;
+  line-height: 1.5;
+  -webkit-font-smoothing: antialiased;
+  min-height: 100dvh;
+}
+
+a {
+  color: inherit;
+}
+
+h1,
+h2,
+h3 {
+  margin: 0;
+  line-height: 1.2;
+  font-weight: 650;
+  letter-spacing: -0.01em;
+}
+
+/* Numbers line up in columns only if they are tabular; a bag of tokens next to
+   a debt in ETH is unreadable otherwise. */
+.num {
+  font-variant-numeric: tabular-nums;
+  font-feature-settings: "tnum" 1;
+}
+
+.page {
+  max-width: var(--page);
+  margin: 0 auto;
+  padding: 0 16px calc(48px + env(safe-area-inset-bottom));
+}
+
+.card {
+  background: var(--card);
+  border: 1px solid var(--line);
+  border-radius: var(--radius);
+  padding: 18px;
+}
+
+.card + .card {
+  margin-top: var(--gap);
+}
+
+.muted {
+  color: var(--muted);
+}
+
+.faint {
+  color: var(--faint);
+}
+
+.small {
+  font-size: 13px;
+}
+
+.label {
+  display: block;
+  font-size: 12px;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  color: var(--faint);
+  margin-bottom: 6px;
+}
+
+.input,
+.textarea {
+  width: 100%;
+  background: var(--ink-2);
+  border: 1px solid var(--line);
+  border-radius: var(--radius-sm);
+  color: var(--text);
+  padding: 11px 12px;
+  font: inherit;
+  outline: none;
+}
+
+.input:focus,
+.textarea:focus {
+  border-color: var(--accent);
+}
+
+.textarea {
+  resize: vertical;
+  min-height: 72px;
+}
+
+.btn {
+  appearance: none;
+  border: 1px solid var(--line-2);
+  background: var(--ink-2);
+  color: var(--text);
+  border-radius: var(--radius-sm);
+  padding: 11px 16px;
+  font: inherit;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.btn:hover:not(:disabled) {
+  border-color: var(--accent);
+}
+
+.btn:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+.btn-primary {
+  background: var(--accent);
+  border-color: var(--accent);
+  color: var(--accent-ink);
+  width: 100%;
+  padding: 14px 16px;
+  font-size: 16px;
+}
+
+.btn-small {
+  padding: 6px 10px;
+  font-size: 13px;
+  font-weight: 500;
+}
+
+.row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.row + .row {
+  margin-top: 8px;
+}
+
+.note {
+  border-left: 2px solid var(--line-2);
+  padding-left: 12px;
+  color: var(--muted);
+  font-size: 13px;
+}
+
+.bad {
+  color: var(--bad);
+}
+
+.good {
+  color: var(--good);
+}

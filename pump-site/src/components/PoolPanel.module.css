@@ -1,0 +1,62 @@
+.title {
+  font-size: 20px;
+}
+
+.lede {
+  margin: 8px 0 18px;
+  color: var(--muted);
+  font-size: 14px;
+}
+
+.stats {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 12px 32px;
+  margin: 0 0 20px;
+  padding-bottom: 16px;
+  border-bottom: 1px solid var(--line);
+}
+
+.stats dt {
+  font-size: 11px;
+  letter-spacing: 0.07em;
+  text-transform: uppercase;
+  color: var(--faint);
+}
+
+.stats dd {
+  margin: 3px 0 0;
+  font-size: 17px;
+}
+
+.forms {
+  display: grid;
+  gap: 18px;
+}
+
+.line {
+  display: flex;
+  gap: 8px;
+}
+
+.line .input {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+.hint {
+  margin: 6px 0 0;
+  color: var(--faint);
+  font-size: 12.5px;
+}
+
+.max {
+  appearance: none;
+  background: none;
+  border: 0;
+  padding: 0;
+  font: inherit;
+  color: var(--accent);
+  cursor: pointer;
+  text-decoration: underline;
+}
