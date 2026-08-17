@@ -34,10 +34,5 @@
     ".next/dev/types/**/*.ts",
     "**/*.mts"
   ],
-  /* `pump-site/` is a second, unrelated Next app that happens to live in this
-     repo until it gets one of its own. It has its own tsconfig and its own
-     dependencies; type-checking it from here would fail on modules this project
-     never installed, and would fail during `next build` — which is the
-     production deploy. */
-  "exclude": ["node_modules", "pump-site"]
+  "exclude": ["node_modules"]
 }

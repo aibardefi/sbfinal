@@ -15,9 +15,6 @@ const eslintConfig = defineConfig([
     // Standalone Node/Playwright harnesses for the mockups — not app code,
     // and they legitimately use require().
     "mockups/**",
-    // A second Next app living here until it gets its own repo. It lints
-    // itself, with its own config and its own dependencies.
-    "pump-site/**",
   ]),
 ]);
 
