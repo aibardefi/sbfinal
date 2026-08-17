@@ -1,5 +1,19 @@
 # Working on this repo
 
+## How to talk to the owner
+
+Short. Plain words. No preamble, no recap of what he just said, no lists of
+options he did not ask for. Answer in the language he wrote in — he writes
+Russian, so answer in Russian, and keep it just as short there.
+
+One or two sentences is a normal reply. If it needs more, it is a table or
+three bullets, not paragraphs. Say what you did and what is left; skip the
+reasoning unless he asks for it.
+
+The same applies to commit messages, PR bodies and anything written into this
+repo's docs. This file is the exception — it is long on purpose, because every
+line in it is a bug that already happened.
+
 Nine full-screen sections, scroll-snapped: the borrow screen, then eight of
 story. Next 16 static export (`output: "export"`), CSS Modules per section,
 design tokens in `globals.css`.
