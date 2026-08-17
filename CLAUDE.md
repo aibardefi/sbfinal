@@ -10,6 +10,20 @@ One or two sentences is a normal reply. If it needs more, it is a table or
 three bullets, not paragraphs. Say what you did and what is left; skip the
 reasoning unless he asks for it.
 
+**Show it, do not describe it.** A screenshot of the change beats a paragraph
+about the change, and it goes with the reply rather than being left somewhere
+for him to find.
+
+**Always give the direct link** — the commit, the branch, the deployed page,
+the explorer. Naming the place and leaving him to look for it is not a link.
+
+**Do the work, all of it, and only it.** He should not have to run anything to
+finish what was asked, and nothing extra gets done on the way past.
+
+**If something could be better, say so, then do what was asked.** One or two
+sentences: what would be better and what it costs. Never improve something
+silently and never skip something silently.
+
 The same applies to commit messages, PR bodies and anything written into this
 repo's docs. This file is the exception — it is long on purpose, because every
 line in it is a bug that already happened.
