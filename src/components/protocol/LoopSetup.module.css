@@ -127,3 +127,22 @@
   outline: 3px solid var(--p1-accent);
   outline-offset: 2px;
 }
+
+/* The slippage field. Sits inside a <dd> beside its unit, so it is sized to the
+   two or three characters it ever holds rather than stretching the row — an
+   input as wide as the column reads as the primary control on a sheet whose
+   primary control is the slider. */
+.slip {
+  width: 3.4em;
+  padding: 0.15em 0.4em;
+  margin-right: 0.3em;
+  font: inherit;
+  text-align: right;
+  color: inherit;
+  background: var(--p1-field, rgba(0, 0, 0, 0.04));
+  border: 1px solid var(--p1-line, rgba(0, 0, 0, 0.18));
+  border-radius: 6px;
+}
+.slip:disabled {
+  opacity: 0.5;
+}

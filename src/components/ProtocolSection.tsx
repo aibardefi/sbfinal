@@ -22,15 +22,19 @@ import {
   riskTone,
 } from "@/lib/health";
 import {
+  bindingLimit,
   borrowForLtv,
   collateralForLtv,
   describeBorrowError,
   describeError,
   exactAmount,
   formatAmount,
+  formatDeviation,
   formatWeth,
   ltvPercentFor,
   parseAmount,
+  shadeForSafety,
+  useBorrowLimit,
   useMarket,
   usePositions,
   useShortAddress,
@@ -65,24 +69,58 @@ import t from "./protocol/theme.module.css";
  * the prices come off chain either way, because a page that invents a coin list
  * is wrong whether or not it can sign.
  *
- * True again. It was false for as long as there was no way to obtain a signer —
- * the whole wallet stack having been removed — and the nine connectors put that
- * back, so the writes below have something to sign with.
+ * ⚠️ **WHAT THIS DOES NOT ASSERT IS THAT A BORROW WILL SUCCEED.** It did not on
+ * the previous deployment and it does on this one, which is exactly why the flag
+ * and the claim have to stay separate. Three admin acts stood between that proxy
+ * and a working borrow for the whole time this site pointed at it —
+ * `riskParams()` unset, `collateralTokens()` empty, `availableCB()` zero — and
+ * none of them was anything this repo could perform.
  *
- * What this does NOT assert is that a borrow will succeed. Two things were read
- * off the contract at the moment it was flipped: `availableCB()` is now about
- * 500,000,000 CB where CLAUDE.md recorded zero, so there is inventory to lend;
- * but `quoteCBInWeth` still reverts `0x533e5228`, the CB/WETH pool's newest
- * observation being far older than the TWAP window allows. Prices are therefore
- * unavailable, and every borrow will fail at simulation until an admin runs
- * `increaseObservationCardinalityNext` on that pool.
+ * All three have now been done on `0x5Dd81006…`, read rather than assumed: the
+ * risk parameters are configured with all three optional checks on, one
+ * collateral is whitelisted, and the desk holds 20,000,000 $CB. The screen still
+ * says each condition in its own words rather than presenting a form that cannot
+ * submit — `depositBlocker` opens on `configured`, and the coin picker already
+ * had the sentence for an empty roster — because the next deployment will start
+ * from the unconfigured state again. Live and usable are different claims and
+ * this flag only makes the first.
  *
- * That failing at simulation rather than after signing is the point of the
- * `simulateContract` step in `tx.ts` — the visitor is told why in a sentence and
- * pays no gas. Live and usable are different claims, and this flag only makes
- * the first one.
+ * ⚠️ And the old proxy is not merely superseded, it is SWITCHED OFF: its
+ * implementation was repointed at a 2.8 KB admin-only contract, so every lending
+ * read against it reverts with empty data. A site left on that address shows a
+ * page where everything failed for no stated reason.
  */
 const LIVE = true;
+
+/**
+ * Whether the levered open is offered. **On, and the contract now carries it.**
+ *
+ * The history is worth one line, because it is why the code survived: the v2
+ * remake dropped `openLeveragedPosition`, this flag hid the row and the sheet
+ * rather than deleting them, and the function came back a day later. Nothing had
+ * to be rebuilt. The alternative had already been paid for once — the
+ * round-by-round `openPositionLoop` UI was written and thrown away when the
+ * contract replaced it with a single swap.
+ *
+ * ⚠️ **THE SELECTOR IS UNCHANGED AND THE FOURTH ARGUMENT IS NOT.** It is
+ * `f8f6e558` either way; what moved is that the argument went from
+ * `minCollateralOut`, a floor on collateral, to `maxDebtCB`, a ceiling on $CB.
+ * `leverageSupport()` cannot see that — a bytecode check proves the call SHAPE
+ * is right and says nothing about the argument — so the only defence is the
+ * simulate in `openLeveragedSteps`. See `src/lib/loop.ts`.
+ *
+ * The real gate stays `leverageSupport()`, which reads the live implementation's
+ * bytecode — so this flag is about whether to SHOW the control, and that one is
+ * about whether it can work. Verified present on `0x1adb6344…`.
+ *
+ * ⚠️ `MAX_LEVERAGE_BPS` is 45_000 and 4.5x does NOT open against today's pools:
+ * measured through the deployment's own quoter, a 3.5-seed buy costs 5.1% over
+ * the oracle's valuation and lands the position at 81.7%, past the 80% cap. 4x
+ * reaches 78.8% and clears. That is a property of these pools, not of the
+ * contract, which is why the sheet warns from the live projection rather than
+ * from the bound.
+ */
+const SHOW_LEVERAGE = true;
 
 /**
  * Where the ruler starts.
@@ -195,27 +233,69 @@ export function ProtocolSection() {
   const drop = dropToLiquidation(ltv);
 
   /**
-   * The most $CB this form can actually get, which is the smallest of three
-   * limits and not just the ratio.
+   * The most $CB this form can actually get — asked of the contract that knows,
+   * not computed here.
    *
-   * The collateral decides one of them — `borrowForLtv` at the UI's shaded cap.
-   * The desk decides the other two: it cannot lend more $CB than it holds, and
-   * `MAX_POSITION_DEBT_BPS` says one position may owe at most a share of that.
-   * A "Max" that ignores either fills the field with a number the simulate then
-   * refuses, which is the one thing a Max button must never do.
+   * ⚠️ **THIS USED TO BE ARITHMETIC AND CANNOT BE ANY MORE.** The old version
+   * took the smallest of three numbers this file could work out: the ratio at
+   * the UI cap, the desk's inventory, and the 20% concentration limit. That was
+   * complete when the LTV was the only rule. It is not: check 3 quotes the real
+   * liquidation route through QuoterV2 — both pool fees, every tick the sale
+   * would cross, the price impact of the size — and it is NON-LINEAR in the
+   * amount, so there is no unit price to scale and nothing on this side can see
+   * it. A Max that ignored it is a number the simulate refuses, which is the one
+   * thing a Max button must never be.
    *
-   * `positionDebtCap` is the whole of the second limit here because this form
-   * only ever opens a *new* position, whose total debt is the borrow. Topping
-   * up an existing one is measured against its current debt too — see the
-   * Borrow tab in `Positions`.
+   * ⚠️ **AND IT IS ARITHMETIC AGAIN, BECAUSE THE RULE COLLAPSED BACK INTO ONE
+   * COMPARISON.** The coverage quote did not go away — it became a LEG of
+   * `maxCB`, the single valuation the gate divides against — so the whole entry
+   * rule is `debt <= maxCB * 80%`. `useBorrowLimit` asks the contract for
+   * `maxCB` and multiplies, which is not a mirror of the gate but its own two
+   * operands. The lens is gone with the checks it inverted.
+   *
+   * The fallback while the call is in flight is the window-leg arithmetic,
+   * shaded by `UI_MAX_LTV`. That is deliberately the LOOSER answer — it cannot
+   * see the executable leg — and it is why `overLimit` below is checked against
+   * the contract's figure only: a fallback that blocked would refuse borrows the
+   * contract would have taken, every time the call was slow.
    */
+  const { limit, loading: limitLoading } = useBorrowLimit(
+    LIVE ? coin?.address : undefined,
+    lockWei,
+    0n,
+    market.data
+  );
+
+  /* `borrowForLtv` is already asked for the shaded ratio, so the fallback needs
+     no further shading; the contract answers on its exact boundary and does. See
+     `shadeForSafety` for why a boundary figure is the wrong thing to put behind
+     a button. */
   const ltvMaxBorrowWei = coin ? borrowForLtv(lockWei, UI_MAX_LTV, coin, cbDecimals, cbUnitWeth) : 0n;
-  const deskMaxBorrowWei = market.data
-    ? market.data.positionDebtCap < market.data.available
-      ? market.data.positionDebtCap
-      : market.data.available
-    : ltvMaxBorrowWei;
-  const maxBorrowWei = ltvMaxBorrowWei < deskMaxBorrowWei ? ltvMaxBorrowWei : deskMaxBorrowWei;
+  const maxBorrowWei = limit ? shadeForSafety(limit.maxBorrowCB) : ltvMaxBorrowWei;
+
+  /**
+   * Over what the contract would allow, and which of the three limits says so.
+   *
+   * ⚠️ **THREE, NOT FOUR, AND THE ONE THAT WENT IS THE ONE THAT MOST NEEDED
+   * NAMING.** `coverage` had the best sentence on this screen — that the pool's
+   * depth was binding and locking more of the same coin would make it worse — and
+   * it no longer has an error of its own to hang on, because the executable quote
+   * is folded into the ratio. The advice survives inside `LtvTooHigh`'s sentence
+   * in `describeError`, which is where it now belongs; it must not be resurrected
+   * as a named limit here, because nothing distinguishes the two legs of `maxCB`
+   * from outside it. `globalDebt` went with the protocol-wide ceiling itself.
+   */
+  /* Against the contract's REAL limit, not the shaded one the Max offers. A
+     typed amount between the two is legal and the simulate will take it; blocking
+     it here would refuse borrows the contract allows. */
+  const overLimit = !!limit && borrowWei > limit.maxBorrowCB;
+  const limitSentence = !limit
+    ? undefined
+    : {
+        ltv: `That is more than this much ${coin?.symbol ?? "collateral"} supports. The most it will take is ${formatAmount(limit.maxBorrowCB, cbDecimals)} ${BORROWED} — borrow less, or lock more if it is the price rather than the pool's depth that is binding.`,
+        inventory: `The desk only holds ${formatAmount(limit.maxBorrowCB, cbDecimals)} ${BORROWED} to lend right now.`,
+        positionCap: `One loan may owe at most ${formatAmount(limit.maxBorrowCB, cbDecimals)} ${BORROWED} — the ${market.data ? market.data.positionDebtCapBps / 100 : 20}% any single position may take of what the desk holds. Borrow less, or open a second position for the rest.`,
+      }[bindingLimit(limit)]
 
   /**
    * The ruler moves whichever field is not pinned.
@@ -257,39 +337,104 @@ export function ProtocolSection() {
    * Why this deposit cannot open anything, whatever is borrowed against it.
    *
    * Split from the amount-shaped refusals below because the levered open does
-   * not use the borrow field at all — `openLeveragedPosition` sizes its own
-   * borrow from the multiple. Folding the two together disabled the leverage
-   * buttons whenever the *plain* form's amount was wrong, which after the
-   * concentration limit arrived meant any deposit big enough for 60% of it to
-   * pass the cap: the visitor was refused leverage outright instead of being
-   * offered the multiple that fits. These are the reasons that really do apply
-   * to both paths.
+   * not use the borrow field at all — it sizes its own borrow from the multiple.
+   * Folding the two together disabled the leverage buttons whenever the *plain*
+   * form's amount was wrong. That path is hidden today (see `SHOW_LEVERAGE`) and
+   * the split stays, because it is also the honest shape: these are the reasons
+   * the DEPOSIT cannot open a loan, and they are worth saying before the visitor
+   * has typed a borrow amount to be told about.
+   *
+   * ⚠️ THE ORDER MATTERS AND IT IS THE CONTRACT'S. Three of the reasons below
+   * refuse EVERY amount including one wei — nothing is configured, the market is
+   * moving too fast, the $CB pool has never been deep enough — so they come
+   * first, ahead of anything about this particular deposit. Telling somebody
+   * their amount is too large when no amount would work is how a screen sends
+   * them to shrink a number for twenty minutes.
    */
   const depositBlocker = !market.data
     ? undefined
-    : market.data.paused
-      ? "New borrowing is paused. Repaying and adding collateral still work."
-      : /* No $CB price means the contract cannot check any ratio, so every
-           borrow reverts at simulation. Said here rather than left to the
-           visitor to discover by pressing the button — `loadMarket` deliberately
-           carries on with a zero so the rest of the page still works. */
-        market.data.cbUnitWeth <= 0n
-        ? /* With the contract's own figures where they are available. The
-             wordless version said only "has not traded recently enough", which
-             is both vaguer than what the revert carries and misleading about
-             what counts as a trade — see `Market.cbPriceGap`. */
-          market.data.cbPriceGap
-          ? `${BORROWED} cannot be priced right now — its pool last moved ${Math.round(market.data.cbPriceGap.age / 60)} minutes ago and the contract averages over trades no older than ${Math.round(market.data.cbPriceGap.max / 60)}. Only a trade that shifts the price counts; small swaps leave it in the same tick and record nothing. Borrowing and withdrawing refuse until one does — repaying, adding collateral and closing a position are unaffected.`
-          : `${BORROWED} cannot be priced right now — its pool has not traded recently enough for the contract's average. Borrowing will refuse until it does; repaying and adding collateral are unaffected.`
-        : coin && !coin.enabled
-        ? `${coin.symbol} is not being accepted for new loans at the moment.`
-        : overBalance
-          ? `That is more ${coin?.symbol ?? ""} than this wallet holds.`
-          : underMinimum
-            ? `Below the ${formatAmount(coin!.minCollateral, coin!.decimals)} ${coin!.symbol} minimum this coin opens with.`
-            : undefined;
+    : /* Nothing is configured, so the gate reverts `RiskParamsUnset` before it
+         reads anything. First because it is the most total of the refusals, and
+         it is not theoretical — it was the LIVE state of the PREVIOUS proxy for
+         the whole time this site pointed at it. A fresh deployment fails closed
+         until a manager calls `setRiskParams`, which is correct and is not a
+         fault. This deployment is configured. */
+      !market.data.configured
+      ? `Not configured yet — its risk limits are unset, so the contract refuses every new loan until an admin sets them.`
+      : market.data.paused
+        ? "New borrowing is paused. Repaying and adding collateral still work."
+        : /**
+           * ⚠️ **THE CONTRACT'S OWN ANSWER, NOT THIS SCREEN'S RECONSTRUCTION OF
+           * IT.** These two checks used to be mirrored here — recomputed from
+           * `quoteTrailing` and a liquidity floor and compared against the
+           * parameters — and the mirror has now been wrong twice over: the depth
+           * check stopped being a floor and became a stability test, so the old
+           * comparison would be blocking on a question the contract does not
+           * ask, in a blocker's confident voice.
+           *
+           * `checkRisksView` runs the real checks in the real order and the
+           * first failure it reports is the first one a borrow would hit. The
+           * deviation figures below are still read from the oracle, but only to
+           * put a NUMBER in the sentence — never to decide.
+           *
+           * Both are all-or-nothing: they refuse every position on the site
+           * including one wei, so there is no amount for the form to offer and
+           * no point drawing a ruler.
+           */
+          coin?.gate.kind === "liquidityUnstable"
+          ? `The ${BORROWED} pool's depth is moving too fast to lend against — liquidity has arrived or left in the last few minutes. That is the market, not your amount, and it settles on its own.`
+          : coin?.gate.kind === "marketUnstable"
+            ? /* The call prices BOTH pools, so the refusal can be either one's
+                 fault and the remedies differ — another coin fixes one and
+                 nothing fixes the other. The deviation figures say which moved;
+                 the coin's own pool is named first because that is the case a
+                 visitor can act on. */
+              coin.unstable
+              ? `${coin.symbol} is moving too fast to lend against — a ${formatDeviation(coin.unstable.worstBps)} gap between its price windows, past the ${formatDeviation(coin.unstable.maxBps)} allowed. Try another coin.`
+              : market.data.cbUnstable
+                ? `${BORROWED} is moving too fast to lend against — a ${formatDeviation(market.data.cbUnstable.worstBps)} gap between its price windows, past the ${formatDeviation(market.data.cbUnstable.maxBps)} allowed. It clears when the price settles.`
+                : `The price is moving too fast right now for the contract to lend against. Nothing is wrong with your amount — try again in a few minutes.`
+            : /* A pool cannot serve the two-hour read at all. An OPERATOR
+                 problem — grow the observation buffer and wait — and the one
+                 thing that must never be described as something a trade fixes.
+                 A span is not shortened by volume, and the last time this site
+                 said otherwise somebody traded a pool three times for nothing. */
+              coin?.gate.kind === "history"
+              ? `One of the pools this loan prices against holds less than the two hours of history the contract averages over. An admin has to grow its buffer, and it then takes hours to fill — trading will not shorten it.`
+              : coin?.gate.kind === "uninitialised"
+                ? `One of the pools this loan prices against was never initialised, so the contract cannot price it.`
+                : /* No $CB price means no ratio can be checked, so every borrow
+                     reverts at simulation. Said here rather than left to the
+                     visitor to discover by pressing the button — `loadMarket`
+                     deliberately carries on with a zero so the rest of the page
+                     still works. */
+                  market.data.cbUnitWeth <= 0n
+                  ? market.data.cbPriceGap === "history"
+                    ? `${BORROWED} cannot be priced — its pool holds less than the two hours of history the contract averages over. An admin has to grow its buffer; trading will not. Repaying and closing still work.`
+                    : `${BORROWED} cannot be priced, so no ratio can be checked and every new loan refuses. Repaying and closing still work.`
+                  : coin && !coin.enabled
+                    ? `${coin.symbol} is not being accepted for new loans at the moment.`
+                    : coin && coin.unitWeth <= 0n
+                      ? coin.priceGap === "history"
+                        ? `${coin.symbol} cannot be priced — its pool holds less than the two hours of history the contract averages over. Another coin will work.`
+                        : `${coin.symbol} cannot be priced by the contract right now, so it will not lend against it.`
+                      : overBalance
+                        ? `That is more ${coin?.symbol ?? ""} than this wallet holds.`
+                        : underMinimum
+                          ? `Below the ${formatAmount(coin!.minCollateral, coin!.decimals)} ${coin!.symbol} minimum this coin opens with.`
+                          : undefined;
 
-  /** Why *this borrow amount* is wrong. Only the plain form is subject to these. */
+  /**
+   * Why *this borrow amount* is wrong. Only the plain form is subject to these.
+   *
+   * ⚠️ `overLimit` is the one that cannot be computed on this side. It is check
+   * 3, the executable liquidation coverage, and it asks what the collateral would
+   * actually FETCH if the whole position were sold — fees on both hops and the
+   * price impact of the size included. That is non-linear in the amount, so no
+   * unit price scales to it and the ruler cannot draw it. The lens is asked
+   * instead, and its answer is also what `maxBorrowWei` is built from, which is
+   * why a Max here is a number the simulate accepts rather than one it refuses.
+   */
   const amountBlocker = !market.data
     ? undefined
     : overCap
@@ -298,7 +443,9 @@ export function ProtocolSection() {
         ? `The desk only has ${formatAmount(market.data.available, cbDecimals)} ${BORROWED} left to lend.`
         : overPositionCap
           ? `One loan may only owe ${market.data.positionDebtCapBps / 100}% of what the desk holds — ${formatAmount(market.data.positionDebtCap, cbDecimals)} ${BORROWED} right now. Borrow less, or open a second position for the rest.`
-          : undefined;
+          : overLimit
+            ? limitSentence
+            : undefined;
 
   const blocker = depositBlocker ?? amountBlocker;
 
@@ -720,7 +867,18 @@ export function ProtocolSection() {
                   <div className={s.under}>
                     <span>{formatWeth(valueInWeth(borrowWei, cbDecimals, cbUnitWeth))}</span>
                     <span className={s.sp} />
-                    {maxBorrowWei > 0n ? (
+                    {/* Not offered while the lens is still answering. The figure
+                        underneath it in that moment is the check-1 fallback,
+                        which knows nothing about how much the collateral would
+                        actually fetch on the way out — so it can be well above
+                        what the contract will take, and a Max that fills the
+                        field with a number the simulate then refuses is worse
+                        than a Max that waits half a second. */}
+                    {limitLoading ? (
+                      <span className={s.pct} aria-live="polite">
+                        Sizing…
+                      </span>
+                    ) : maxBorrowWei > 0n ? (
                       <button
                         type="button"
                         className={s.pct}
@@ -800,7 +958,7 @@ export function ProtocolSection() {
                     to look for it, since nothing on the opening screen hinted
                     that it was there. Disabled says both things at once: this
                     exists, and it needs an amount first. */}
-                {LIVE && coin ? (
+                {SHOW_LEVERAGE && LIVE && coin ? (
                   <div className={s.levRow}>
                     <span className={s.levLbl}>or open levered</span>
                     {LEVERAGE_PRESETS.map((multiple) => (
@@ -911,7 +1069,11 @@ export function ProtocolSection() {
           reviewed. Unmounted when closed rather than hidden, so its own tx state
           does not survive into the next time it opens. */}
       <LoopSetup
-        open={levering !== undefined}
+        /* `SHOW_LEVERAGE` again rather than only on the row above: `levering` is
+           set by that row and by nothing else today, but a sheet that can open
+           is a sheet that will, and the whole point of hiding rather than
+           deleting is that the two halves must not drift into disagreement. */
+        open={SHOW_LEVERAGE && levering !== undefined}
         theme={theme}
         wallet={wallet}
         coin={coin}

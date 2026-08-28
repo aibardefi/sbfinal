@@ -14,8 +14,11 @@ import {
   formatWeth,
   ltvPercentFor,
   parseAmount,
+  shadeForSafety,
   useCloseQuote,
+  usePositionBorrowLimit,
   useTokenBalance,
+  useWithdrawLimit,
   valueInWeth,
   type Market,
   type Position,
@@ -350,6 +353,36 @@ function Manage({
   const capHeadroom =
     market.positionDebtCap > position.debtCB ? market.positionDebtCap - position.debtCB : 0n;
 
+  /**
+   * The two gated actions, sized by the contract that knows rather than here.
+   *
+   * Same reasoning as the Max on the opening form, and the same reason it could
+   * is arithmetic again — the executable quote that used to be a separate,
+   * non-linear check is a LEG of `maxCB` now, so the whole entry rule is
+   * `debt <= maxCB * 80%` and both of these are that multiplication over an
+   * `eth_call` to the lending contract itself. `CBLendingLens` is gone.
+   *
+   * Note they read the position's collateral and debt ON CHAIN, at the block
+   * they run in — not this page's copy, which is up to thirty seconds old. That
+   * matters most on `borrow`, where the concentration cap is measured against an
+   * inventory every other loan is also drawing down.
+   *
+   * Both are asked for whatever tab is open, not just the one that needs them.
+   * The alternative is a hook whose arguments change with a tab, which re-fires
+   * on every switch and leaves the Max blank each time somebody looks at it.
+   */
+  const { limit: borrowLimit, loading: borrowLimitLoading } = usePositionBorrowLimit(
+    position.id,
+    market
+  );
+  const { max: withdrawMax, loading: withdrawMaxLoading } = useWithdrawLimit(position.id);
+
+  /* True while the number behind the Max for THIS tab is still being fetched.
+     The button is withheld rather than filled from a looser fallback — see the
+     note on the opening form's Max. */
+  const maxLoading =
+    (action === "borrow" && borrowLimitLoading) || (action === "withdraw" && withdrawMaxLoading);
+
   const max =
     action === "repay"
       ? // Clamped to the wallet, not just the debt: the contract clamps an
@@ -361,16 +394,31 @@ function Manage({
       : action === "add"
         ? walletBalance
         : action === "withdraw"
-          ? position.collateralAmount
+          ? /* Never the whole collateral. Positions always carry debt — full
+               repayment auto-closes them — so a full withdrawal can never pass
+               the health check: zero collateral prices to an infinite ratio.
+               `useWithdrawLimit` answers what is actually reclaimable, by
+               inverting both legs of the valuation — `maxCollateralForExactOutput`
+               is the contract's own inverse of the executable one, which has no
+               arithmetic inverse at all. Reclaiming everything goes through Repay
+               or Close.
+
+               Shaded, like every boundary figure this site puts behind a button:
+               the contract answers on its exact limit and the sizing call and the
+               spending call are not in the same block. See `shadeForSafety`. */
+            withdrawMax !== undefined
+            ? shadeForSafety(withdrawMax)
+            : undefined
           : action === "borrow"
-            ? /* The desk's two limits, whichever binds first. The ratio is the
-                 third and is handled by the ruler's own `UI_MAX_LTV` bound, so
-                 this is only what the inventory allows. Borrow used to offer no
-                 Max at all; it needs one now, because the limit it would hit is
-                 no longer visible anywhere on this sheet. */
-              capHeadroom < market.available
-              ? capHeadroom
-              : market.available
+            ? /* All three limits at once. The fallback is the inventory pair
+                 alone, which is the looser answer — so it is only ever a
+                 placeholder while the call is in flight, and `maxLoading` keeps
+                 it off the button meanwhile. */
+              (borrowLimit
+                ? shadeForSafety(borrowLimit.maxBorrowCB)
+                : capHeadroom < market.available
+                  ? capHeadroom
+                  : market.available)
             : undefined;
 
   const value = parseAmount(amount, decimals);
@@ -625,7 +673,16 @@ function Manage({
                 : "—"}
           </span>
           <span className={s.sp} />
-          {max !== undefined && max > 0n ? (
+          {/* Withheld while the lens is answering, on Borrow and Withdraw. The
+              placeholder underneath is the looser of the two figures, so a 100%
+              pressed against it would fill the field with an amount the simulate
+              refuses — the one thing a Max must never do. Repay and Add are
+              sized from the wallet and the debt and never wait. */}
+          {maxLoading ? (
+            <span className={s.pct} aria-live="polite">
+              Sizing…
+            </span>
+          ) : max !== undefined && max > 0n ? (
             <div className={s.pcts}>
               {[25, 50, 75, 100].map((p) => (
                 <button

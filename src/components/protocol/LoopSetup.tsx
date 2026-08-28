@@ -5,8 +5,15 @@ import { Modal } from "./Modal";
 import { TxStatus } from "./TxStatus";
 import { LeverageSlider } from "./LeverageSlider";
 import { LIQ_LTV, MAX_LTV, riskOf, riskTone } from "@/lib/health";
-import { leverageSupport, openLeveragedSteps, projectLeverage, type LeverageSupport } from "@/lib/loop";
-import { swapCostBps, swapFees } from "@/lib/swap";
+import {
+  DEFAULT_SLIPPAGE_BPS,
+  leverageCeiling,
+  leverageSupport,
+  openLeveragedSteps,
+  projectLeverage,
+  type LeverageSupport,
+} from "@/lib/loop";
+import { quoteLeveredBuy, swapCostBps, swapFees } from "@/lib/swap";
 import {
   borrowForLtv,
   describeBorrowError,
@@ -92,6 +99,17 @@ export function LoopSetup({
   /** undefined while the capability read is in flight. */
   const [support, setSupport] = useState<LeverageSupport>();
   const [explaining, setExplaining] = useState(false);
+  /**
+   * The visitor's slippage allowance, as a percentage string so the field can be
+   * cleared while typing. Blank and unparseable both fall back to the default.
+   *
+   * It is an input rather than a constant because the right value is a function
+   * of the trade's SIZE against the pool's DEPTH, and this screen changes the
+   * size with every drag of the slider — the buy is `(L - 1)` times the seed.
+   * A number that clears a 2x open on a deep pair can be refused outright at
+   * 4.5x on a thin one.
+   */
+  const [slipText, setSlipText] = useState(String(DEFAULT_SLIPPAGE_BPS / 100));
   const [error, setError] = useState<string>();
   const [planning, setPlanning] = useState(false);
   const { state, send, reset } = useTx();
@@ -136,12 +154,105 @@ export function LoopSetup({
 
   const cbUnitWeth = market?.cbUnitWeth ?? 0n;
 
+  /* Clamped, not validated: 0 is legal and means "any fill", and anything past
+     100% would make the floor negative. Parsed leniently so a half-typed "2."
+     does not blank the figures under it. */
+  const slipPct = Number(slipText.replace(",", "."));
+  const slippageBps = Number.isFinite(slipPct)
+    ? Math.max(0, Math.min(10_000, Math.round(slipPct * 100)))
+    : DEFAULT_SLIPPAGE_BPS;
+
+  /**
+   * What the buy will actually cost in $CB, quoted along the route the contract
+   * takes.
+   *
+   * ⚠️ **THIS IS LOAD-BEARING AND THE OBVIOUS SUBSTITUTE IS BADLY WRONG.** Since
+   * the buy became exact-output the fourth argument is a $CB ceiling, and sizing
+   * it from the oracle price plus the pool fees lands ~6.5 percentage points
+   * short on this deployment's pools — a 3.5 CASHCAT buy quotes ~21,289 $CB
+   * against a fee-only estimate of ~20,007, because price impact on a shallow
+   * memecoin pool is several times the fees. Every levered open sized that way
+   * reverts `Too much requested`, every time, for a reason nothing on screen
+   * would explain.
+   *
+   * It also makes the projection honest. The old one fed `feeBps` in as the
+   * cost, which showed 4.5x resting under the 80% cap when the real figure is
+   * past it — offering a multiple the contract refuses. With the quote in,
+   * `overCap` fires on the multiples that genuinely cannot open.
+   *
+   * Debounced with the amount rather than fired per keystroke: it walks real
+   * ticks in two pools.
+   */
+  const expectedBought =
+    lockWei > 0n && leverage > 1
+      ? (lockWei * BigInt(Math.round((leverage - 1) * 10_000))) / 10_000n
+      : 0n;
+
+  /* Stamped with the inputs it was fetched for, which is this repo's pattern for
+     every async read (see `Stamped` in `protocol.ts`) and here it is what keeps
+     the effect free of a synchronous `setState`. A quote for a different multiple
+     is not stale, it is wrong — it would put the previous size's ceiling behind
+     the button — so a mismatched stamp reads as "no quote" rather than as the
+     last answer. */
+  const [quote, setQuote] = useState<{ key: string; cost: bigint }>();
+  const quoteKey =
+    open && coin && fees && expectedBought > 0n
+      ? `${coin.address}:${expectedBought}:${fees.collFee}:${fees.cbFee}`
+      : undefined;
+
+  useEffect(() => {
+    if (!quoteKey || !coin || !fees) return;
+    let cancelled = false;
+    const timer = window.setTimeout(() => {
+      void quoteLeveredBuy({
+        cToken: coin.address,
+        amountOut: expectedBought,
+        collFee: fees.collFee,
+        cbFee: fees.cbFee,
+      })
+        .then((cost) => !cancelled && setQuote({ key: quoteKey, cost }))
+        /* No view quoter, or a pool that cannot serve the quote. The projection
+           falls back to the fee-only cost and says so via `plan.quoted`; the
+           transaction itself falls back the same way in `openLeveragedSteps`. */
+        .catch(() => {});
+    }, 400);
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timer);
+    };
+  }, [quoteKey, coin, fees, expectedBought]);
+
+  const quotedCostCB = quote && quote.key === quoteKey ? quote.cost : undefined;
+
+  /* The buy's cost as a fraction of what the contract itself says that
+     collateral is worth — which is the form `projectLeverage` wants, because the
+     LTV it feeds is debt over the same valuation. */
+  const seedValueCB =
+    coin && market && expectedBought > 0n
+      ? borrowForLtv(expectedBought, 100, coin, market.cbDecimals, market.cbUnitWeth)
+      : 0n;
+  const quotedCost =
+    quotedCostCB !== undefined && seedValueCB > 0n
+      ? Number(quotedCostCB) / Number(seedValueCB) - 1
+      : undefined;
+
+  /* The exact number the router will be given, shown rather than described — a
+     tolerance is an abstraction and this is the thing that gets compared. */
+  const ceilingPlan =
+    coin && quotedCostCB !== undefined && lockWei > 0n && leverage > 1
+      ? leverageCeiling({ lockWei, leverage, quotedDebtCB: quotedCostCB, slippageBps })
+      : undefined;
+
   const plan =
     coin && feeBps !== undefined && support && cbUnitWeth > 0n && lockWei > 0n
       ? projectLeverage({
           leverage,
           feeBps,
-          slippage: support.slippage,
+          cost: quotedCost,
+          /* The visitor's own allowance, so "if the fill is poor" describes the
+             ceiling this sheet will actually send rather than a default they may
+             have changed. */
+          slippage: slippageBps / 10_000,
           maxLtv: MAX_LTV,
           liqLtv: LIQ_LTV,
         })
@@ -153,13 +264,16 @@ export function LoopSetup({
    * What the contract will borrow for this multiple, and whether the desk's
    * concentration limit allows it.
    *
-   * `openLeveragedPosition` buys `(L - 1)` seeds worth of collateral, so the
-   * debt is `(L - 1)` times the seed's value in $CB — which is exactly
-   * `borrowForLtv` at a ratio of `(L - 1) × 100`, quoted through the same unit
-   * prices and rounded down the same way. That figure is then checked against
-   * `MAX_POSITION_DEBT_BPS` of the inventory like any other borrow, and a
-   * levered open is the easiest way to trip it: the multiple, not the amount
-   * typed in, is what decides how much is borrowed.
+   * ⚠️ **THE DEBT IS WHAT THE BUY CHARGES, NOT `(L-1)` SEEDS PRICED OFF THE
+   * ORACLE.** Since the buy became exact-output the contract names the
+   * collateral and lets the cost fall on the debt, so this is the quote — and the
+   * two differ by the whole of the price impact, which on these pools is several
+   * times the pool fees. The oracle-priced figure is the fallback only, for when
+   * there is no quote to be had, and it is knowingly short.
+   *
+   * That figure is checked against `MAX_POSITION_DEBT_BPS` of the inventory like
+   * any other borrow, and a levered open is the easiest way to trip it: the
+   * multiple, not the amount typed in, is what decides how much is borrowed.
    *
    * Warned about rather than clamped, for the reason the rest of this screen
    * refuses to guess at limits — the cap moves with the inventory between this
@@ -167,20 +281,25 @@ export function LoopSetup({
    * settles it. The suggestion below is a floor on what will fit, not a promise.
    */
   const borrowWei =
-    coin && market && leverage > 1
+    quotedCostCB ??
+    (coin && market && leverage > 1
       ? borrowForLtv(lockWei, (leverage - 1) * 100, coin, market.cbDecimals, market.cbUnitWeth)
-      : 0n;
+      : 0n);
   const overDeskCap = !!market && borrowWei > 0n && borrowWei > market.positionDebtCap;
 
   /* The largest multiple whose borrow still fits, for the sentence that says so.
      A ratio of two 18-decimal amounts through doubles: both are far past 2^53
      but the quotient is small, so the error is in the fifteenth digit and the
-     result is floored to two decimals anyway. */
+     result is floored to two decimals anyway.
+
+     Inflated by the quoted cost, because the debt is: a multiple sized against
+     the bare oracle value would be offered as fitting and then refused. */
   const seedInCB =
     coin && market ? borrowForLtv(lockWei, 100, coin, market.cbDecimals, market.cbUnitWeth) : 0n;
+  const seedCostCB = seedInCB > 0n ? Number(seedInCB) * (1 + (quotedCost ?? 0)) : 0;
   const fittingLeverage =
-    market && seedInCB > 0n
-      ? Math.max(min, Math.floor((1 + Number(market.positionDebtCap) / Number(seedInCB)) * 100) / 100)
+    market && seedCostCB > 0
+      ? Math.max(min, Math.floor((1 + Number(market.positionDebtCap) / seedCostCB) * 100) / 100)
       : undefined;
 
   const run = async () => {
@@ -194,6 +313,7 @@ export function LoopSetup({
         coin,
         lockWei,
         leverage,
+        slippageBps,
       });
       /* The concentration limit is the likeliest way this refuses, and it
          refuses with two $CB amounts in it — which need the decimals `loop.ts`
@@ -238,30 +358,44 @@ export function LoopSetup({
             screen behind this one.
           </p>
           <p>
-            <b>Where it comes to rest is arithmetic, not a choice.</b> {leverage.toFixed(2)}x means{" "}
-            {leverage.toFixed(2)} coins of collateral against a debt worth {(leverage - 1).toFixed(2)}{" "}
-            of them, so the ratio is {(((leverage - 1) / leverage) * 100).toFixed(1)}% before costs.
-            2x is 50%, 3x is 66.7%, 4x is 75%, and the contract&apos;s ceiling of {max}x is 77.8% —
-            which is why there is no 5x: 5x is exactly the {MAX_LTV}% limit, so it could never open.
+            <b>Where it comes to rest is arithmetic, not a choice.</b> {leverage.toFixed(2)}x means
+            exactly {leverage.toFixed(2)} coins of collateral — the contract names what it buys —
+            against a debt of whatever that buy cost. Cost nothing, and the ratio would be{" "}
+            {(((leverage - 1) / leverage) * 100).toFixed(1)}%: 2x is 50%, 3x is 66.7%, 4x is 75%.
+            That is the floor under it, not the number, because the buy always costs something.
           </p>
           <p>
-            <b>The buy pays a swap fee</b>
-            {feeBps !== undefined ? ` of ${(feeBps / 100).toFixed(2)}%` : ""}, and it is charged
-            whatever the price then does. You pay it on the borrowed part only, so it costs{" "}
-            {(leverage - 1).toFixed(2)} times that — which is the whole reason the stake shown is
-            under 1.00x before anything has moved.
+            <b>What the buy costs is the whole story</b>
+            {plan?.quoted ? ` — ${(plan.cost * 100).toFixed(2)}% at today's depth` : ""}, and it is
+            mostly not the swap fee
+            {feeBps !== undefined ? ` of ${(feeBps / 100).toFixed(2)}%` : ""}. The rest is price
+            impact: you are buying {(leverage - 1).toFixed(2)} coins for every one you lock, through
+            one memecoin pool, and a bigger multiple moves the price against itself. It lands on the
+            debt, so it pushes the ratio up rather than handing you fewer coins — which is also why
+            the stake shown is under 1.00x before anything has moved.
+            {plan ? (
+              <>
+                {" "}
+                At {leverage.toFixed(2)}x that puts this position at {plan.ltv.toFixed(1)}%
+                {plan.overCap
+                  ? `, past the ${MAX_LTV}% limit — so it cannot open, whatever the slider allows.`
+                  : "."}
+              </>
+            ) : null}
           </p>
           <p>
-            <b>A bad fill lands on you, not on the debt.</b> The borrow is sized from the average
-            price; the swap then returns whatever it returns. So less collateral arriving means a
-            higher ratio than the arithmetic above, and the contract re-checks it against the{" "}
-            {MAX_LTV}% limit afterwards — past that the whole transaction unwinds and you have paid
-            only gas.
+            <b>A bad fill lands on the debt, not on the coins.</b> The contract names the
+            collateral it buys, so {leverage.toFixed(2)}x really does leave you holding{" "}
+            {leverage.toFixed(2)} coins for every one you lock — and whatever that buy costs
+            becomes what you owe. So a poor fill shows up as a bigger debt and a higher ratio, not
+            as fewer coins, and the contract re-checks that ratio against the {MAX_LTV}% limit
+            afterwards — past it the whole transaction unwinds and you have paid only gas.
             {support ? (
               <>
                 {" "}
-                It will accept a fill up to {(support.slippage * 100).toFixed(1)}% below the average,
-                which is the worst case the figures call out.
+                The most that buy may cost is yours to cap on the previous screen — the contract no
+                longer derives a bound — and the figures there spell out the {BORROWED} ceiling
+                being sent and where a fill at it would leave the position.
               </>
             ) : null}
           </p>
@@ -290,6 +424,8 @@ export function LoopSetup({
         value={leverage}
         min={min}
         max={max}
+        /* The cost-free floor, and only until the quote lands. The real ratio is
+           higher by the buy's cost — see the explainer. */
         ltv={plan?.ltv ?? ((leverage - 1) / leverage) * 100}
         tone={tone}
         presets={PRESETS}
@@ -315,13 +451,62 @@ export function LoopSetup({
             <dt>Liquidated by a fall of</dt>
             <dd data-tone="danger">{plan.dropToLiquidation.toFixed(1)}%</dd>
           </div>
-          {/* Last, and never omitted. This is the number the leverage costs. */}
+          {/* Last of the outcome figures, and never omitted. This is the number
+              the leverage costs. */}
           <div className={s.rd}>
             <dt>Your stake afterwards</dt>
             <dd data-tone={plan.equityMultiple < 1 ? "danger" : "safe"}>
               {plan.equityMultiple.toFixed(2)}x
             </dd>
           </div>
+
+          {/**
+           * The one input on this sheet, and the one that decides whether the
+           * transaction can complete at all.
+           *
+           * It shipped as a fixed 1% and that was too tight to open anything at
+           * the top of the range: the router refused with "Too little received"
+           * every time. The fees are subtracted separately and read from the
+           * chain, so this covers PRICE IMPACT — the pool's depth against the
+           * size of the buy, which is `(L - 1)` times the seed and therefore
+           * grows every time the slider moves right. No constant is right for
+           * every size, which is why this is a field.
+           *
+           * The floor is spelled out beside it rather than described. A
+           * percentage is an abstraction; the amount of collateral the router
+           * will actually compare against is the thing that decides the outcome.
+           */}
+          <div className={s.rd}>
+            <dt>Slippage allowed</dt>
+            <dd>
+              <input
+                className={s.slip}
+                type="text"
+                inputMode="decimal"
+                value={slipText}
+                onChange={(e) => setSlipText(e.target.value)}
+                disabled={busy}
+                aria-label="Slippage allowed, in percent"
+              />
+              %{" "}
+              {plan.quoted
+                ? `on top of the ${(plan.cost * 100).toFixed(2)}% the buy is quoted at`
+                : `on top of the ${(plan.feeBps / 100).toFixed(2)}% fees`}
+            </dd>
+          </div>
+          {ceilingPlan && market ? (
+            /* ⚠️ THE NUMBER CHANGED TOKEN AND DIRECTION. This row used to read
+               "the swap must deliver at least N CASHCAT" — a floor on the
+               collateral. The contract's fourth argument is a $CB ceiling now,
+               so what the router compares against is a debt, and showing the old
+               figure would be showing a number that is not sent. */
+            <div className={s.rd}>
+              <dt>The buy may cost at most</dt>
+              <dd>
+                {formatAmount(ceilingPlan.maxDebtCB, market.cbDecimals)} {BORROWED}
+              </dd>
+            </div>
+          ) : null}
         </dl>
       ) : (
         <p className={s.muted}>
@@ -332,6 +517,16 @@ export function LoopSetup({
               : "Reading the pool fees…"}
         </p>
       )}
+
+      {plan ? (
+        <p className={s.caveat}>
+          That allowance has to cover price impact, which the fees do not and which grows with the
+          size of the buy — on a thin pair 3% is nearer the mark than 1%. Too tight and the router
+          refuses and nothing happens; too loose and a bad fill reaches the {MAX_LTV}% check
+          instead. At this ceiling the position would rest at {plan.worstLtv.toFixed(1)}%
+          {plan.quoted ? null : ", and the pool fees are standing in for a quote the contract could not give, so treat it as optimistic"}.
+        </p>
+      ) : null}
 
       <button type="button" className={s.how} onClick={() => setExplaining(true)}>
         How it works

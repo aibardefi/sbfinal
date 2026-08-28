@@ -15,13 +15,36 @@
  * reverts `NotPositionOwner`, and in the version where it did not the borrowed
  * $CB would land in Multicall3's own balance and stay there.
  *
+ * **Leverage is back on chain (2026-08-26) and this file is wired to it.** It
+ * was absent for one implementation, which is why the file survived that gap
+ * intact — see `SHOW_LEVERAGE` in `ProtocolSection.tsx` for the switch that hid
+ * the UI meanwhile. `leverageSupport()` still checks the live bytecode before
+ * anything is offered, and that check is the one that matters: it is made
+ * against the chain rather than against a constant somebody has to remember.
+ *
+ * ⚠️ **THE SELECTOR IS STILL `f8f6e558` AND THE FOURTH ARGUMENT NOW MEANS THE
+ * OPPOSITE THING.** It was `minCollateralOut`, a MINIMUM of collateral to
+ * receive; it is `maxDebtCB`, a MAXIMUM of $CB to spend. Both are `uint256`, so
+ * the selector, the ABI and the type system all accept the stale one — and the
+ * two are denominated in different tokens three orders of magnitude apart, so a
+ * caller that kept the old number hands over a ceiling ~5000x too small and
+ * reverts `Too much requested` every single time. That is the safe direction and
+ * it is not a warning; nothing surfaces until somebody presses the button.
+ *
+ * ⚠️ **THE BUY IS EXACT-OUTPUT NOW, so the cost lands on the DEBT.** The old
+ * shape borrowed a fixed amount, spent it all and booked whatever arrived, which
+ * put the cost on the collateral and opened a requested 4.5x at 4.430x. The
+ * position now holds EXACTLY `L` seeds and owes whatever the buy charged. Every
+ * figure in `projectLeverage` follows from that and none of the old arithmetic
+ * survived it.
+ *
  * **This is not the old loop renamed.** `openPositionLoop` is gone from the
  * deployed implementation. It borrowed and swapped in rounds, converged on the
  * LTV cap wherever you pointed it, and handed back the trailing borrow as $CB.
- * `openLeveragedPosition` borrows once, swaps once, and rests at `(L-1)/L` — so
- * the multiple, not a target ratio, is what the visitor chooses, and nothing is
- * handed back. Every figure below is computed from that shape; none of the
- * round-by-round arithmetic survived.
+ * `openLeveragedPosition` borrows once, swaps once, and rests at
+ * `(L-1)(1+c)/L` — so the multiple, not a target ratio, is what the visitor
+ * chooses, and nothing is handed back. Every figure below is computed from that
+ * shape; none of the round-by-round arithmetic survived.
  */
 
 import type { Address, WalletClient } from "viem";
@@ -29,6 +52,7 @@ import { lendingAbi } from "./abi";
 import { DEPLOYMENT, publicClient } from "./chain";
 import { type CollateralToken } from "./protocol";
 import { approvalStep, type Step } from "./tx";
+import { quoteLeveredBuy, swapCostBps, swapFees } from "./swap";
 
 /**
  * How much to add to the estimate before sending `openLeveragedPosition`.
@@ -79,8 +103,23 @@ const BPS = 10_000;
  * changes on an upgrade, which is a reload away.
  */
 const ERC1967_IMPL_SLOT = "0x360894a13ba1a3210667c828492db98dca3e2076cc3735a920a3ca505d382bbc";
-/** `openLeveragedPosition(address,uint256,uint256)`. */
-const OPEN_LEVERAGED_SELECTOR = "cdfcbbf7";
+/**
+ * `openLeveragedPosition(address,uint256,uint256,uint256)`.
+ *
+ * ⚠️ THE FOUR-ARGUMENT ONE. `cdfcbbf7` was the three-argument version and is a
+ * DIFFERENT FUNCTION, not an older spelling of this one. Looking for the wrong
+ * selector here is not a near miss: a proxy accepts a call to a selector its
+ * implementation lacks and reverts with nothing to read, so the check would
+ * report the feature missing on a chain that has it, or present on one that
+ * cannot take this call shape.
+ *
+ * ⚠️ **AND IT IS NO LONGER SUFFICIENT ON ITS OWN.** This selector survived the
+ * 2026-08-28 change that reversed the meaning of the fourth argument, so finding
+ * it proves the call SHAPE is right and says nothing about whether the argument
+ * is. There is no on-chain check for that — see the module note. The only
+ * defence is that `openLeveragedSteps` simulates before it signs.
+ */
+const OPEN_LEVERAGED_SELECTOR = "f8f6e558";
 
 export type LeverageSupport = {
   /** Whether the implementation carries `openLeveragedPosition` at all. */
@@ -88,14 +127,67 @@ export type LeverageSupport = {
   /** MIN_LEVERAGE_BPS / MAX_LEVERAGE_BPS, as multiples. 1.0001 and 4.5 today. */
   min: number;
   max: number;
-  /** `maxSlippageBps` as a fraction — how far below the TWAP a fill may land. */
+  /**
+   * The tolerance the swap's CEILING is built from, as a fraction.
+   *
+   * ⚠️ NO LONGER READ FROM THE CHAIN. `maxSlippageBps` is gone from the contract
+   * — the bound is a caller argument (`maxDebtCB`), and the contract's own note
+   * explains why it had to be: no constant large enough to clear the round-trip
+   * fee would leave the top of the leverage range reachable, and the right number
+   * depends on the fee tiers of whatever is whitelisted. So this is OUR number
+   * now, and `DEFAULT_SLIPPAGE_BPS` below is where it comes from.
+   */
   slippage: number;
 };
+
+/**
+ * How far below the expected fill the levered buy may land, ON TOP of the pool
+ * fees, in basis points. The default; the sheet lets it be changed.
+ *
+ * ⚠️ **IT SITS ON TOP OF A QUOTE NOW, NOT ON TOP OF THE FEES.** `quoteLeveredBuy`
+ * walks the real curve, so price impact is already in the number this pads —
+ * which leaves this covering only the drift between the block that quoted and
+ * the block that executes. That makes 300 generous rather than marginal, and it
+ * is kept there anyway: an over-wide ceiling costs a retry at worst, and the
+ * fee-only fallback path still needs the impact headroom.
+ *
+ * ⚠️ THIS WAS 100 AND 100 WAS WRONG. It shipped with the reasoning that a tight
+ * floor is the safe direction — true as far as it goes, and it ignored the thing
+ * this number exists for. Price impact is not a fee: it is the pool's depth
+ * against the size of the trade, and the levered buy is `(L - 1)` times the seed
+ * through a single memecoin pool. At 4.5x that is 3.5 seeds bought in one hop,
+ * and on the pairs this deployment lists the impact alone clears 1% easily. The
+ * result was `Too little received` on the router and a levered open that could
+ * not be completed at all — the failure is free, but "free" is not the same as
+ * "works".
+ *
+ * 300 is what a working reference implementation of this same screen uses
+ * against the same pools, and it is the honest starting point rather than a
+ * guess: on thin pairs 3% is nearer the mark than 1%.
+ *
+ * It stays adjustable because no constant is right for every size. The trade-off
+ * to keep in view, in both directions:
+ *   - TOO TIGHT and the router refuses. Nothing is spent, nothing is lost but
+ *     gas, and the visitor cannot open the position however many times they try.
+ *   - TOO LOOSE and a genuinely bad fill goes through. ⚠️ The collateral is fixed
+ *     at `L` seeds now, so a bad fill does NOT buy fewer coins — it buys the same
+ *     coins for more debt, which pushes the real LTV up into the contract's own
+ *     80% check (unwinding everything for gas) or lands just short of it, which
+ *     is a worse loan than the one on screen. Same conclusion the old comment
+ *     reached by the opposite mechanism, which is exactly why it was worth
+ *     rewriting rather than leaving: the reasoning was inverted even though the
+ *     advice was not.
+ */
+export const DEFAULT_SLIPPAGE_BPS = 300;
 
 /* The contract's own values, used only when the reads fail. Deliberately the
    conservative end: a slider that offers less than the contract allows costs a
    visitor some leverage, one that offers more costs them a reverted simulate. */
-const FALLBACK: Omit<LeverageSupport, "deployed"> = { min: 1.0001, max: 4.5, slippage: 0.02 };
+const FALLBACK: Omit<LeverageSupport, "deployed"> = {
+  min: 1.0001,
+  max: 4.5,
+  slippage: DEFAULT_SLIPPAGE_BPS / BPS,
+};
 
 let support: Promise<LeverageSupport> | undefined;
 
@@ -115,10 +207,9 @@ export function leverageSupport(): Promise<LeverageSupport> {
       /* Settled, not `all`: an older implementation may carry the function
          without the getters, and losing the whole capability check over a
          missing constant would turn a working button off. */
-      const [min, max, slip] = await Promise.allSettled([
+      const [min, max] = await Promise.allSettled([
         publicClient.readContract({ ...lending, functionName: "MIN_LEVERAGE_BPS" }),
         publicClient.readContract({ ...lending, functionName: "MAX_LEVERAGE_BPS" }),
-        publicClient.readContract({ ...lending, functionName: "maxSlippageBps" }),
       ]);
       const bps = (r: PromiseSettledResult<bigint>, fallback: number) =>
         r.status === "fulfilled" && r.value > 0n ? Number(r.value) / BPS : fallback;
@@ -127,7 +218,8 @@ export function leverageSupport(): Promise<LeverageSupport> {
         deployed: true,
         min: bps(min, FALLBACK.min),
         max: bps(max, FALLBACK.max),
-        slippage: bps(slip, FALLBACK.slippage),
+        /* Ours, not the contract's — `maxSlippageBps` no longer exists. */
+        slippage: DEFAULT_SLIPPAGE_BPS / BPS,
       };
     } catch {
       // A read that failed is not evidence the function is there.
@@ -140,24 +232,50 @@ export function leverageSupport(): Promise<LeverageSupport> {
 export type LeverageProjection = {
   /** What was asked for. */
   leverage: number;
-  /** Collateral at the end, as a multiple of the seed. Under `leverage`, by the
-      swap's cost — the contract buys `(L-1)` seeds worth and the fill is short. */
+  /**
+   * Collateral at the end, as a multiple of the seed.
+   *
+   * ⚠️ **EXACTLY `L` NOW, and that is the whole of what exact-output changed.**
+   * It used to be `1 + (L-1)(1-cost)` — under the multiple, because the swap's
+   * shortfall came out of the collateral. The contract NAMES the collateral it
+   * buys, so a requested 4.5x really does hold 4.5 seeds. The cost has not gone
+   * anywhere; it moved to `debtMultiple`.
+   */
   collateralMultiple: number;
-  /** Debt at the end, in the same units. Exactly `L - 1`: it is sized from the
-      TWAP before the swap and does not move with the fill. */
+  /**
+   * Debt at the end, valued in the same seed units — `(L-1)(1+cost)`.
+   *
+   * ⚠️ **THIS IS THE ONE THAT MOVES WITH THE FILL NOW, and it is the reverse of
+   * what this file used to say.** The debt used to be fixed before the swap and
+   * the collateral variable; it is the other way round.
+   */
   debtMultiple: number;
   /** Stake at the end vs the seed. Nothing is handed back, so this is all of it. */
   equityMultiple: number;
-  /** Where it comes to rest at the expected fill. */
+  /** Where it comes to rest at the quoted cost: `(L-1)(1+cost)/L`. */
   ltv: number;
-  /** Where it comes to rest if the swap fills at the floor the contract allows. */
+  /**
+   * Where it comes to rest if the buy fills all the way out at the ceiling this
+   * sheet will actually send.
+   *
+   * ⚠️ **THIS IS A REAL BOUND, NOT A GUESS, and that is new.** `maxDebtCB` caps
+   * the debt at exactly this, and the collateral is fixed at `L` regardless — so
+   * no outcome the contract will accept is worse than this number. Previously the
+   * worst case was open-ended on the collateral side and this figure was an
+   * estimate.
+   */
   worstLtv: number;
   dropToLiquidation: number;
-  /** The two pool fees, compounded — see `swap.ts`. */
+  /** The two pool fees, compounded — the FLOOR under `cost`, not `cost` itself. */
   feeBps: number;
-  /** True when even the expected fill breaks the cap, so the open cannot work. */
+  /** What the buy actually costs over the contract's own valuation of what it
+      buys, as a fraction. Quoted where possible; the fees alone otherwise. */
+  cost: number;
+  /** Whether `cost` came from a live quote or is the fee-only lower bound. */
+  quoted: boolean;
+  /** True when even the quoted cost breaks the cap, so the open cannot work. */
   overCap: boolean;
-  /** True when only a bad fill breaks it: it will usually go through, and the
+  /** True when only the ceiling breaks it: it will usually go through, and the
       simulate is what settles it. */
   atRisk: boolean;
 };
@@ -165,75 +283,133 @@ export type LeverageProjection = {
 /**
  * What `openLeveragedPosition` does, in the contract's own terms.
  *
- * One borrow, one swap, and an identity worth stating because every number here
- * falls out of it. The contract buys `(L - 1)` seeds worth of collateral and
- * books `seed + bought` against a debt worth `(L - 1)` seeds, so:
+ * One borrow, one exact-output buy, and an identity worth stating because every
+ * number here falls out of it. The contract buys EXACTLY `(L - 1)` seeds worth of
+ * collateral and books `seed + bought` against whatever the buy charged, so with
+ * `c` the buy's cost over the contract's own valuation of that collateral:
  *
- *   collateral = 1 + (L - 1)(1 - cost)      debt = L - 1
- *   stake      = collateral - debt = 1 - (L - 1) · cost
- *   LTV        = debt / collateral
+ *   collateral = L          debt = (L - 1)(1 + c)
+ *   stake      = L - (L - 1)(1 + c)
+ *   LTV        = (L - 1)(1 + c) / L
  *
- * The stake line is the one to read twice. The leverage costs exactly `(L - 1)`
- * swap fees before any price has moved — at 4x and a 1.99% trip that is 6% of
- * the deposit gone the instant it opens, and the screen shows it as 0.94x rather
- * than describing it.
+ * ⚠️ **EVERY LINE OF THAT CHANGED ON 2026-08-27 AND THE OLD ONE LOOKS RIGHT.**
+ * The previous shape was `collateral = 1 + (L-1)(1-c)`, `debt = L-1`, resting at
+ * `(L-1)/L`. Both are plausible, both are simple, and they disagree by about half
+ * a percentage point of LTV at a 3% cost — enough to offer a multiple that
+ * reverts. The tell is which side the cost lands on: exact-INPUT put it on the
+ * collateral, exact-OUTPUT puts it on the debt.
  *
- * **The debt does not vary with the fill and the collateral does.** The borrow
- * is quoted from the TWAP; the swap then returns whatever it returns. So a bad
- * fill lands entirely on the collateral side and pushes the real LTV *above*
- * `(L-1)/L`, which is why `worstLtv` is computed at the contract's slippage
- * floor and not at the fee. `_openPosition` re-reads the oracle afterwards and
- * reverts `LtvTooHigh` past 80%, unwinding the swap and the seed pull with it —
- * so the failure is free, but it is a failure, and the screen says which
- * multiples can reach it.
+ * The stake line is the one to read twice. The leverage costs `(L - 1) · c`
+ * before any price has moved — and `c` is NOT the pool fees. On this deployment's
+ * pools a 3.5-seed buy quotes 8.5% over the oracle valuation against 1.99% of
+ * fees, because price impact on a shallow memecoin pool dwarfs them. Passing
+ * `feeBps` alone here produces a projection that clears 80% comfortably for a
+ * multiple the contract then refuses, which is why `cost` is quoted.
  *
- * Price impact is not modelled beyond the pool fees, so `ltv` is a best case and
- * `worstLtv` is the contract's own worst case. The truth is between them.
+ * `_openPosition` re-runs the checks on the real post-state and reverts
+ * `LtvTooHigh` past 80%, unwinding the swap and the seed pull with it — so a bad
+ * outcome is free, but it is a failure, and the screen says which multiples reach
+ * it.
  */
 export function projectLeverage({
   leverage,
   feeBps,
+  cost,
   slippage,
   maxLtv,
   liqLtv,
 }: {
   leverage: number;
   feeBps: number;
-  /** `maxSlippageBps` as a fraction. The floor the swap may fill at. */
+  /**
+   * The buy's cost over the contract's valuation of what it buys, as a fraction.
+   *
+   * Quoted by `quoteLeveredBuy` where the deployment has a view quoter, which is
+   * the only way to see price impact. Omitted, it falls back to the pool fees —
+   * a LOWER BOUND, and `quoted` says so, because a projection built on it is
+   * optimistic in the one direction that matters.
+   */
+  cost?: number;
+  /** Tolerance above the quoted cost, as a fraction — the ceiling's headroom. */
   slippage: number;
   maxLtv: number;
   liqLtv: number;
 }): LeverageProjection {
   const borrowed = Math.max(0, leverage - 1);
-  const cost = feeBps / BPS;
+  const fees = feeBps / BPS;
+  const quoted = cost !== undefined;
+  const c = cost ?? fees;
 
-  const ltvAt = (fill: number) => {
-    const collateral = 1 + borrowed * (1 - fill);
-    return collateral > 0 ? (borrowed / collateral) * 100 : 0;
-  };
+  // Collateral is exactly `L`; only the debt varies. Both LTVs are that one
+  // division at two different costs.
+  const ltvAt = (atCost: number) => (leverage > 0 ? (borrowed * (1 + atCost) * 100) / leverage : 0);
 
-  const collateralMultiple = 1 + borrowed * (1 - cost);
-  const ltv = ltvAt(cost);
-  /* The swap will not accept a fill below this, so no outcome is worse — but the
-     contract's health check does not care why the collateral is short, and at a
-     `maxSlippageBps` of 1000 this is what puts the top of the range in reach of
-     `LtvTooHigh`. Measured at whichever is worse, since a slippage setting
-     tighter than the pool fees does not make the fee go away. */
-  const worstLtv = ltvAt(Math.max(cost, slippage));
+  const debtMultiple = borrowed * (1 + c);
+  const ltv = ltvAt(c);
+  /* The ceiling `openLeveragedSteps` sends is the quoted cost plus this
+     tolerance, and `maxDebtCB` makes it a hard bound — the contract cannot book
+     more debt than that, and the collateral is `L` either way. So this is the
+     worst LTV the transaction can possibly open at, not an estimate of one. */
+  const worstLtv = ltvAt((1 + c) * (1 + slippage) - 1);
 
   return {
     leverage,
-    collateralMultiple,
-    debtMultiple: borrowed,
+    // Exactly the multiple. See the field's own note.
+    collateralMultiple: leverage,
+    debtMultiple,
     // Nothing is handed back — every borrowed token was spent on collateral.
-    equityMultiple: collateralMultiple - borrowed,
+    equityMultiple: leverage - debtMultiple,
     ltv,
     worstLtv,
     dropToLiquidation: ltv > 0 ? Math.max(0, (1 - ltv / liqLtv) * 100) : 100,
     feeBps,
+    cost: c,
+    quoted,
     overCap: ltv > maxLtv,
     atRisk: ltv <= maxLtv && worstLtv > maxLtv,
   };
+}
+
+/**
+ * The ceiling the levered buy will be sent with, in $CB.
+ *
+ * ⚠️ **THIS WAS `leverageFloor` AND IT RETURNED A COLLATERAL AMOUNT.** The
+ * fourth argument of `openLeveragedPosition` reversed meaning, so the number
+ * changed token, changed direction and changed magnitude — ~21,289 $CB where the
+ * old one said ~3.5 CASHCAT for the same trade. Nothing about the call site's
+ * shape catches that; see the module note.
+ *
+ * Exported so the sheet can SHOW the number it is about to send rather than
+ * describing it. That matters more than it sounds: this is the one input on the
+ * screen whose consequence is invisible — a tolerance is an abstraction, and
+ * "the buy may cost at most 21,928 $CB" is the thing the router will actually
+ * compare against.
+ *
+ * `expected` is `(L - 1)` seeds of collateral, which needs no price at all: the
+ * whole point of a multiple is that it is denominated in the seed. Turning that
+ * into a $CB ceiling is what needs the quote.
+ */
+export function leverageCeiling({
+  lockWei,
+  leverage,
+  quotedDebtCB,
+  slippageBps,
+}: {
+  lockWei: bigint;
+  leverage: number;
+  /** What `quoteLeveredBuy` said the buy costs, in $CB. */
+  quotedDebtCB: bigint;
+  slippageBps: number;
+}): { expected: bigint; maxDebtCB: bigint } {
+  const leverageBps = BigInt(Math.round(leverage * BPS));
+  const expected =
+    leverageBps > BigInt(BPS) ? (lockWei * (leverageBps - BigInt(BPS))) / BigInt(BPS) : 0n;
+  /* Rounds UP, and the direction is deliberate: this is a ceiling, so a wei lost
+     to truncation is a wei of headroom the router does not have, and the whole
+     call reverts for it. */
+  const slack = BigInt(Math.max(0, Math.round(slippageBps)));
+  const maxDebtCB = (quotedDebtCB * (BigInt(BPS) + slack) + BigInt(BPS) - 1n) / BigInt(BPS);
+  return { expected, maxDebtCB };
 }
 
 /**
@@ -248,11 +424,31 @@ export function projectLeverage({
  * `approvalStep` is for. So this is two signatures the first time and one
  * thereafter.
  *
- * There is deliberately no slippage argument to pass through, and the contract
- * would not take one: it derives the swap's floor from the same TWAP ticks that
- * sized the borrow. A caller-supplied number would be a second opinion the
- * contract has not agreed to, which is the same rule the rest of `protocol.ts`
- * follows about prices.
+ * ⚠️ **THE FOURTH ARGUMENT IS A $CB CEILING AND USED TO BE A COLLATERAL FLOOR.**
+ * The selector did not change with it, so this is the one place in the repo where
+ * getting it wrong compiles, type-checks, simulates against the right function
+ * and still reverts. `leverageCeiling` builds it and the name says which
+ * direction it goes.
+ *
+ * ⚠️ **IT IS QUOTED, NOT DERIVED, and the difference is not marginal.** The
+ * temptation is to size the ceiling the way the old floor was sized: take
+ * `(L-1)` seeds, price them off the oracle, add the pool fees. Measured against
+ * this deployment's pools that lands ~6.5 percentage points short — a 3.5 CASHCAT
+ * buy quotes 21,289 $CB against an oracle-plus-fees estimate of ~20,007 — because
+ * price impact on a shallow memecoin pool is several times the fees and no unit
+ * price contains it. Every levered open sized that way reverts `Too much
+ * requested`, on every attempt, for a reason nothing on screen would explain.
+ *
+ * So `quoteLeveredBuy` walks the real curve through the deployment's own view
+ * quoter, and `slippageBps` is headroom on top of THAT rather than a stand-in for
+ * it. The fee-only figure survives as a fallback for a deployment with no view
+ * quoter, where a ceiling that is too tight costs a retry and no money.
+ *
+ * The direction of the risk is worth keeping in mind while reading that. The
+ * collateral is fixed at `L` seeds and the debt is what varies, so a loose
+ * ceiling does not buy less collateral — it buys the same collateral for more
+ * debt, which pushes the real LTV up into the contract's own 80% check and
+ * unwinds everything for gas. A tight one costs a retry.
  */
 export async function openLeveragedSteps({
   wallet,
@@ -260,6 +456,7 @@ export async function openLeveragedSteps({
   coin,
   lockWei,
   leverage,
+  slippageBps = DEFAULT_SLIPPAGE_BPS,
 }: {
   wallet: WalletClient;
   account: Address;
@@ -267,13 +464,51 @@ export async function openLeveragedSteps({
   lockWei: bigint;
   /** The multiple, as shown on the slider. Converted to bps here, once. */
   leverage: number;
+  /** Tolerance above the QUOTED cost, in bps. Defaults to
+      `DEFAULT_SLIPPAGE_BPS`; the sheet passes the visitor's own. */
+  slippageBps?: number;
 }): Promise<Step[]> {
   /* The contract's own units, and checked against MIN/MAX_LEVERAGE_BPS on
      chain — so a multiple outside the range comes back as
      `LeverageOutOfBounds` rather than being quietly clamped here. */
   const leverageBps = BigInt(Math.round(leverage * BPS));
 
-  const args = [coin.address, lockWei, leverageBps] as const;
+  /* What the contract is about to buy: `(L - 1)` seeds worth, in the
+     collateral's own units, so no price is needed for the amount itself — the
+     whole point of a multiple is that it is denominated in the seed. */
+  const expectedBought = (lockWei * (leverageBps - BigInt(BPS))) / BigInt(BPS);
+
+  /* Both pool fees, read from the chain and compounded. A failure here must not
+     silently produce a ceiling of zero, so it falls back to the worst tier a
+     Uniswap V3 pool can have (1% twice) rather than to nothing. */
+  const { cbFee, collFee } = await swapFees(coin.address).catch(() => ({
+    cbFee: 10_000,
+    collFee: 10_000,
+  }));
+
+  /* What that buy costs in $CB, along the route the contract will take. The
+     fallback is the oracle's own valuation of the collateral inflated by the
+     pool fees — knowingly short of the truth by whatever the price impact is,
+     which is why it is only reached when there is no view quoter to ask. It errs
+     tight, so it costs a retry rather than a bad loan. */
+  const quotedDebtCB = await quoteLeveredBuy({
+    cToken: coin.address,
+    amountOut: expectedBought,
+    collFee,
+    cbFee,
+  }).catch(async () => {
+    const valued = await publicClient.readContract({
+      ...lending,
+      functionName: "windowMaxCB",
+      args: [coin.address, expectedBought],
+    });
+    const feeBps = BigInt(swapCostBps(cbFee, collFee));
+    return (valued * (BigInt(BPS) + feeBps)) / BigInt(BPS);
+  });
+
+  const { maxDebtCB } = leverageCeiling({ lockWei, leverage, quotedDebtCB, slippageBps });
+
+  const args = [coin.address, lockWei, leverageBps, maxDebtCB] as const;
 
   return [
     ...(await approvalStep(wallet, account, coin.address, coin.symbol, lockWei)),
@@ -281,9 +516,10 @@ export async function openLeveragedSteps({
       label: `Opening at ${leverage.toFixed(2)}x`,
       run: async () => {
         // Still simulates first, for the same reason everything else here does:
-        // the contract's own revert reaches the visitor as a sentence. This is
-        // also the only thing that can settle whether a fill will clear the LTV
-        // cap, which is why the screen warns rather than blocks.
+        // the contract's own revert reaches the visitor as a sentence. It is also
+        // the only thing that can settle whether the resulting debt clears the
+        // LTV cap, which is why the screen warns rather than blocks — and the
+        // only check on the argument's direction, which nothing on chain catches.
         const { request } = await publicClient.simulateContract({
           account,
           ...lending,

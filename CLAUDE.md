@@ -27,6 +27,8 @@ non-production branch to its own URL and leaves the domain alone.
 | Artwork budget | `--art` on `.stage` in `globals.css`; each section converts it |
 | Borrow screen | `src/components/ProtocolSection.tsx` + `protocol/`; `LIVE` arms it |
 | Chain layer | `src/lib/` — `chain` `rpc` `abi` `protocol` `wallet` `tx`; viem, no wagmi |
+| Sizing a borrow | `maxCB` via `useBorrowLimit` — arithmetic again; the lens is gone |
+| Leverage | on; `SHOW_LEVERAGE` in `ProtocolSection.tsx` still hides it if needed |
 | Wallets | `src/lib/connectors.ts` is the registry — add one there, not in the panel |
 | Wallet session | `src/lib/useWalletConnection.ts` → `Providers` → `useWallet()` context |
 | Connect panel | `src/components/protocol/ConnectPanel.tsx`; icons are inline SVG |
@@ -154,38 +156,180 @@ its low digits, which is why `exactAmount` exists beside `formatAmount` and why
 revert reaches the visitor as a sentence instead of a paid-for failure; do not
 replace that with a client-side guess at the limit.
 
-**A price that "comes back when someone trades" may be unreachable by trading.**
-The borrow screen said $CB could not be priced and to wait for the pool to
-trade; trading it repeatedly did not clear it. `twapWindow` on prod is **600**,
-not the 3600 `initialize` sets, and `TwapOracle` rejects a newest observation
-older than `window / 4` — so a trade buys **150 seconds** of pricing and no hand
-can keep a website inside that. Two things make it worse: a V3 pool writes an
-observation only when a swap *changes the current tick*, so small round trips
-record nothing at all, and it writes at most one per block. Read the pool before
-believing any of it — `slot0()` gives the index and cardinality, `observations(i)`
-gives timestamps, and the gaps between them are the answer. Here cardinality was
-1024 and history spanned five days, so nothing was starved; the window was simply
-set too low for the tolerance it implies. `setTwapWindow` is MANAGER_ROLE, and
-its own natspec is the rule: grow cardinality first, raise the window second.
+**The protocol moved again, and this time the old proxy was switched OFF.**
+`0x5Dd81006…` is the current CBLending, behind implementation `0x1adb6344…`, with
+`CBOracle` at `0xF8Ed6455…`. `0xcC1078db…` is the previous one and it is not
+merely superseded: its implementation slot was repointed at `0xe3B37Ef5…`, 2.8 KB
+carrying only the UUPS and AccessControl surface, so every lending read against it
+now reverts with **empty data**. That is the worst shape this failure takes — a
+proxy accepts a call to a selector its implementation lacks and reverts with
+nothing to decode, so the site does not show an error naming the problem, it shows
+a page where every read failed for no stated reason. Third time this shape has
+bitten here, first time by deliberate decommission rather than rename.
+`CB`, `WETH`, `router` and `cbPool` carry over unchanged — read back off the new
+proxy, not copied.
 
-**Quote a swap by simulating the swap.** `closeUsingCollateral` returns the
-collateral the owner keeps, so `eth_call` runs the real exact-output trade
-against real pool state and hands back the executable number, impact included,
-then discards it — and reverts `InsufficientCollateralToClose(cbShortfall)` with
-the exact top-up when the collateral cannot cover the debt. One simulation is
-both the preview and the error. Do not price it from the TWAP, which answers what
-the pool averaged rather than what this trade costs, and do not reach for the
-constant-product estimator in this repo: it models a V2 curve the prod pools are
-not. This is also the only exit that reads no oracle, so it keeps working in
-exactly the conditions described above, where borrowing and withdrawing fail.
+**The whole pricing surface moved out of the lending contract, then a valuation
+moved back in.** `quoteCollateralInWeth` and `quoteCBInWeth` went first; `ltvBps`
+became `ltv`; then `conservativeLtvBps` — which returned a RATIO — was replaced by
+`maxCB`, which returns a VALUE and leaves the ratio to the caller. Unit prices for
+the ruler still come from `CBOracle.quoteTrailing`, and *which* of its four numbers
+each leg takes is the rule, not a detail: collateral at the MINIMUM of
+spot/5m/30m/2h, $CB debt at the MAXIMUM. Take the same number for both and the
+ruler agrees with itself and disagrees with the gate.
 
-**Live and usable are different claims.** Read at block 28579361: `paused` false,
-MAX_LTV 8000, LIQ 9000, one collateral token, and `availableCB` about 500,000,000
-CB — funded, where it used to be zero. But `quoteCBInWeth` still reverts
-`0x533e5228`: the CB/WETH pool's observation cardinality is 1, so no TWAP window
-can be satisfied. Prices are unavailable and every borrow fails at simulation
-until an admin runs `increaseObservationCardinalityNext` on that pool. `LIVE` is
-true; that is not a claim the product works.
+**A ratio is a limit again, and the lens is gone with the checks it inverted.**
+There were five checks and only the first was a ratio; there are three now, and
+the executable-coverage quote that used to be its own non-linear gate is a LEG of
+`maxCB` — which is the minimum of the trailing windows and what selling the whole
+position would really raise. So the entire entry rule is
+`debt <= maxCB(cToken, collateral) * MAX_LTV_BPS / BPS`, and a Max is that
+multiplication rather than a contract call that runs the checks backwards.
+`CBLendingLens` at `0x80458CDc…` is **stale, not merely redundant**: it still
+answers in terms of `byCoverage` and `byGlobalDebt`, two limits this contract does
+not have. No lens can beat the function the gate itself calls.
+
+**Withdrawals are the one thing that still cannot be divided.** `maxCB`'s window
+leg is `mulDiv` and inverts by proportion; its executable leg walks real ticks, is
+concave, and has no arithmetic inverse at all. `maxCollateralForExactOutput` is
+the contract's own inversion of it — "what must be SOLD to raise exactly this much
+$CB" — and the collateral a position must keep is the larger of the two
+inversions. Dividing anyway understates it, which hands somebody a withdrawal the
+simulate then refuses.
+
+**Two of the three checks are the contract's to answer, not the screen's.**
+`checkRisksView(cToken)` runs market stability and CB-pool depth in the gate's own
+order and reverts with the reason; the site used to mirror both from
+`quoteTrailing` and a liquidity floor. The mirror has now been wrong twice over —
+the depth check stopped being a floor and became a *stability* test — so it was
+deleted rather than rescaled. Deviation figures are still read, but only to put a
+number in the sentence, never to decide whether to block.
+
+**The depth check is not a floor and a floor could never have done its job.** The
+accumulator sums `dt / L`, so the harmonic mean is violently asymmetric: over five
+minutes a one-second spike UP from 1e20 to 1e30 moves the reading 0.3%, invisible
+under any tolerance, while a one-second DIP moves it by a factor of thirty
+million. Means ignore spikes and are dominated by dips. `minHistoricalLiquidity`
+only ever stopped just-in-time liquidity *indirectly*, by demanding depth in the
+first place; `historicalLiquidityDeviationBps` compares live↔5m↔30m↔2h instead,
+and the LIVE leg is load-bearing because a spike younger than five minutes barely
+registers in any of the means.
+
+**`riskParamsSet()` was deleted and `riskParams()` reverting is what replaced
+it.** An unconfigured deployment now reverts `RiskParamsUnset` from the getter
+rather than handing back a struct of zeros — because those zeros read as "a
+manager turned every optional check off" when the truth is "this does not work
+yet", and the two want opposite responses. A `view` that reverts is ordinary here;
+`eth_call` carries the data back and viem decodes it like any error.
+
+**There is one LTV now, which closed a gap this file had written down.**
+`liquidationLtv` and `isLiquidatable` are gone and `liquidate` was folded into
+`closeUsingCollateral` (owner OR `LIQUIDATOR_ROLE`, and a liquidator is paid
+nothing). The keeper's trigger uses the same division `ltv` reports, so the
+colour, the risk word and the 90 mark on every ruler are finally computed from the
+ratio that actually decides liquidation. `health.ts` keeping ONE risk scale — which
+the handover note in `public/design/` insisted on — is why nothing on the screen
+had to move.
+
+**The two all-or-nothing checks are still conditions, not numbers.** Market
+stability and CB-pool depth refuse one wei as readily as a million, so they are
+things to state up front rather than amounts to shrink against — which is what
+makes "can I open at all" a well-posed question with no amount in it, and why
+`checkRisksView` takes no amount. Passing them is necessary and not sufficient.
+
+**The oracle's failure mode changed, so the old explanation is now wrong advice.**
+The previous `TwapOracle` rejected any observation older than a quarter of its
+window, which is why a quiet pool killed the site and why somebody once traded a
+pool three times to no effect. `UniswapOracle` anchors every window at the pool's
+*last observation*, so staleness is irrelevant — a pool nobody has touched for a
+day prices perfectly. What it needs is that the buffer SPAN two hours, and volume
+cannot shorten a span: the remedy is `increaseObservationCardinalityNext` and then
+waiting. `StaleOracle`, `DegradedOracle`, `ZeroWindow` were deleted from the ABI
+rather than left behind, because an error decoder for a revert that can no longer
+happen is a sentence the site is ready to tell somebody about a mechanism the
+contract does not have. What replaces them is `OLD` — a bare *string* revert from
+Uniswap's own `observe`, with no ABI entry, matched on `reason`.
+
+**Read it before believing any of it, including this.** Live, configured and
+usable are three claims, and on the previous proxy only the first held for the
+whole time this site pointed at it — `riskParamsSet()` false, `collateralTokens()`
+empty, `availableCB()` 0. All three hold on `0x5Dd81006…`, read not assumed: risk
+parameters configured with all three optional checks on at 10% tolerances and a
+`viewQuoter` set, one collateral whitelisted (CASHCAT, `0x020bfC65…`, 1% pool,
+1e18 minimum), 20,000,000 $CB of inventory, `nextPositionId` 3 with none open.
+`maxCB` and `maxCBView` were checked against each other at the head block and
+agree to the wei, which is what makes the `…View` twins safe to batch. The next
+deployment starts from the unconfigured state again, so the screen keeps saying
+each condition in its own words.
+
+**`Error` is not an error name.** The formatter printed "The contract refused
+this: Error." because viem calls the standard `Error(string)` revert — every
+`require(cond, "message")` — `errorName: "Error"`, with the actual message in the
+arguments. The `default:` branch matched that first and threw the message away,
+and because it returned early it also made the `OLD` check sitting after the
+switch **unreachable**: a whole branch that read correctly and had never once
+run. Uniswap's pool, `TransferHelper` and SwapRouter02 all predate custom errors
+and still revert with short strings, so this is not a rare path — `Too little
+received` is a levered open whose fill came in under its floor, the single most
+likely way a leverage transaction fails. `describeStringRevert` in `protocol.ts`
+is the table; anything unlisted quotes the string, which a visitor can at least
+search for. When adding a `default:` that returns, check what it now shadows.
+
+**Leverage: the selector is not enough any more, check the ARGUMENT.**
+`openLeveragedPosition` is still `f8f6e558`, still four arguments — and its fourth
+one reversed meaning on 2026-08-28, from `minCollateralOut` (a minimum of
+collateral) to `maxDebtCB` (a maximum of $CB). Both are `uint256`, so the
+selector, the ABI and the type system all accept the stale one, and the two are
+denominated in different tokens ~5000x apart on this pair. A caller that kept the
+old number reverts `Too much requested` every single time. `leverageSupport()`
+reads the live bytecode and proves the call *shape*; only the simulate in
+`openLeveragedSteps` catches the argument.
+
+**The buy is exact-OUTPUT, so the cost lands on the DEBT.** The old shape borrowed
+a fixed amount, spent it all and booked whatever arrived, which put the cost on
+the collateral and opened a requested 4.5x at 4.430x. The position now holds
+EXACTLY `L` seeds and owes whatever the buy charged, so it rests at
+`(L-1)(1+c)/L`, not `(L-1)/L`. Both formulas look right and they disagree by
+enough to offer a multiple that reverts.
+
+**Size the ceiling from a QUOTE, never from the oracle plus the fees.** Slippage
+is the caller's — `maxSlippageBps` is gone and is not coming back — and the
+tempting way to build the ceiling is to price `(L-1)` seeds off the oracle and add
+the two pool fees. Measured through the deployment's own `viewQuoter`, that lands
+~6.5 percentage points short: a 3.5 CASHCAT buy quotes ~21,289 $CB against a
+fee-only estimate of ~20,007, because price impact on a shallow memecoin pool is
+several times the fees. Every levered open sized that way reverts, on every
+attempt, for a reason nothing on screen would explain. The contract publishes four
+quoting readings and **none of them is this direction** — `quoteExactOutput` along
+the sell path is what the levered buy needs, and it is quoted internally and never
+exposed, so `swap.ts` asks the view quoter directly. That is also the only raw
+quoter call in the repo, and it sizes the borrower's own ceiling, never a limit.
+
+**`MAX_LEVERAGE_BPS` is 45_000 and 4.5x does not open.** Measured live: 4x lands
+at 78.8% and clears, 4.5x lands at 81.7% and reverts `LtvTooHigh`. The cap is a
+contract bound; the reachable ceiling is a property of whatever pools are
+whitelisted, so the sheet warns from the live projection rather than the bound —
+and feeding it the pool fees instead of the quote shows 4.5x at a comfortable
+79.4%, which is exactly the number that would offer a button that cannot work.
+Mind the direction of the risk: the collateral is fixed at `L` seeds now, so a
+loose ceiling does not buy less collateral, it buys the same collateral for more
+debt — pushing the real LTV up into the 80% check, which unwinds everything for
+gas.
+
+**Hiding beat deleting, and this is the proof.** For the one implementation where
+leverage was absent, `SHOW_LEVERAGE` in `ProtocolSection.tsx` hid the row and the
+sheet and nothing else changed; when the function returned, flipping it back plus
+the new signature was the whole of the work. The alternative had already been paid
+for once - the round-by-round `openPositionLoop` UI was written and thrown away
+when the contract replaced it with a single swap.
+
+**The borrow screen does not fit on a phone, and did not before this work either.**
+Measured: 792px in a 568px viewport on an iPhone SE, 824px in 812px on an
+iPhone X. `npm run audit` reports it as FIT/BOTTOM failures on
+"Lock memes.Borrow $CB." at 20-odd viewports; the eight story screens are clean.
+It is a pre-existing overflow on the panel that grew the most functionality, not a
+regression - confirmed by stashing and re-measuring the same viewports. Anything
+added to that panel should be measured against those numbers, not against zero.
 
 ## Facts that are settled
 

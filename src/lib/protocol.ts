@@ -9,22 +9,177 @@ import {
   parseUnits,
   type Address,
 } from "viem";
-import { erc20Abi, lendingAbi } from "./abi";
+import { erc20Abi, lendingAbi, oracleAbi } from "./abi";
 import { DEPLOYMENT, publicClient } from "./chain";
 import { coinColour, rosterEntry, rosterIndex } from "@/components/protocol/tokens";
-import { MAX_LTV } from "./health";
+import { MAX_LTV, SAFETY_BPS } from "./health";
 
 /**
  * Everything the borrow screen reads from CBLending, and the arithmetic that
  * turns a ratio on a ruler into an amount the contract will accept.
  *
  * The screen holds no list of coins, no price and no inventory figure of its
- * own. `collateralTokens()` is the roster, `collateralConfigs()` says which of
- * them may still be borrowed against, and `quoteCollateralInWeth` /
- * `quoteCBInWeth` are the same TWAP reads `_positionLtv` uses to decide whether
- * a borrow reverts. Anything computed from a different source is a second
- * opinion the contract has not agreed to.
+ * own. `collateralTokens()` is the roster and `collateralConfigs()` says which of
+ * them may still be borrowed against.
+ *
+ * ⚠️ **THE PRICE SOURCE MOVED, AND IT IS NOT A RENAME.** `quoteCollateralInWeth`
+ * and `quoteCBInWeth` are gone from the lending contract. Prices now come from
+ * `CBOracle.quoteTrailing`, and the important part is WHICH of the four numbers
+ * it returns each leg takes: collateral is valued at the MINIMUM of
+ * spot / 5m / 30m / 2h and CB debt at the MAXIMUM, because that is exactly what
+ * `windowMaxCB` does. Take the same number for both and the ruler agrees with
+ * itself and disagrees with the gate.
+ *
+ * The reason a unit price still works is unchanged: `quoteAtTick` is a `mulDiv`
+ * and so linear in the amount, so one price per coin per poll scales to any
+ * amount locally, and the ruler moves without an RPC call per pixel.
+ *
+ * ⚠️ **THE RATIO IS THE WHOLE AMOUNT-SHAPED RULE AGAIN, AND THE UNIT PRICES ARE
+ * STILL NOT IT.** There are three checks. Two — market stability and CB-pool
+ * depth — are all-or-nothing: they refuse every amount including one wei, so they
+ * are conditions rather than limits, and `checkRisksView` is the contract's own
+ * answer to them. The third is the ratio, and its valuation is `maxCB`: the
+ * MINIMUM of the trailing windows and what selling the whole position would
+ * executably raise, fees and price impact included.
+ *
+ * So the unit prices below mirror only the FIRST of those two legs. They are
+ * linear and therefore cheap enough to redraw a ruler with; the executable leg is
+ * concave and can bind under them. That is the whole division of labour on this
+ * screen: `ltvPercentFor` and `borrowForLtv` DRAW, `useBorrowLimit` — which asks
+ * the contract for `maxCB` — SIZES, and the simulate before the write settles it.
  */
+
+/**
+ * Why a pool cannot be priced, when it cannot.
+ *
+ * Three reasons, and they are not interchangeable — they were one vague sentence
+ * before and it cost somebody a morning of trading a pool that was never going
+ * to help.
+ *
+ * `history` is the pool's observation buffer not reaching two hours past its
+ * anchor. It is the ONLY one a trade can eventually fix, and only by growing the
+ * buffer's span, which takes time rather than volume — the remedy is
+ * `increaseObservationCardinalityNext` plus hours of waiting, not a swap.
+ * `uninitialised` is a pool that was never initialised at all. `unavailable` is
+ * anything else, and is deliberately not described any further than that.
+ *
+ * ⚠️ Note what is NOT here any more: staleness. The old oracle rejected any
+ * observation older than a quarter of its window, so a quiet pool killed every
+ * borrow on the site and the screen carried a whole explanation of it.
+ * `UniswapOracle` anchors its windows AT the pool's last observation, so the
+ * gap between that observation and now is excluded rather than extrapolated —
+ * a pool nobody has traded for a day prices exactly as well as a busy one. Every
+ * sentence about "the pool has gone quiet" was deleted with the mechanism.
+ */
+export type PriceGap = "history" | "uninitialised" | "unavailable";
+
+/**
+ * How far a pool's four price windows have drifted apart, against the tolerance
+ * check 2 enforces.
+ *
+ * The contract compares `spot ↔ 5m`, `5m ↔ 30m` and `30m ↔ 2h`, each as a
+ * fraction of the LONGER window of the pair, and refuses if any one exceeds
+ * `maxDeviationBps`. `worstBps` is the largest of the three, so `worstBps >
+ * maxBps` is precisely the condition that raises `MarketUnstable`.
+ *
+ * Computed on this side rather than waited for, because check 2 is
+ * all-or-nothing: it refuses every amount including one wei, so there is no
+ * number for a form to offer and the only useful thing a screen can do is say so
+ * before the visitor fills anything in. It is a mirror of the rule and carries a
+ * mirror's caveat — the contract's answer at its own block is the one that
+ * counts, and the simulate is still what proves it.
+ */
+export type Stability = {
+  /**
+   * The widest of the three adjacent gaps, in basis points.
+   *
+   * ⚠️ CAN BE `Infinity`, and that is the fail-closed answer rather than a bug: a
+   * window that prices to zero cannot be a denominator, and a non-zero value
+   * against it is an infinite deviation — which is exactly what the contract's
+   * own `_deviationBps` returns for it. Anything rendering this must say a word
+   * rather than a number in that case; `formatDeviation` is that.
+   */
+  worstBps: number;
+  maxBps: number;
+};
+
+/**
+ * A deviation as a percentage, or a word when it is not a number.
+ *
+ * `Infinity` reaches here whenever a price window came back as zero, and
+ * "Infinity%" in a sentence about a memecoin's price is worse than no figure at
+ * all — it reads as a rendering fault, which is the one reading that makes a
+ * visitor distrust the rest of the page.
+ */
+export const formatDeviation = (bps: number) =>
+  Number.isFinite(bps) ? `${(bps / 100).toFixed(1)}%` : "an unreadable amount";
+
+/**
+ * The four tunable limits and the four switches, as read.
+ *
+ * Carried whole rather than picked apart because which checks are RUNNING
+ * decides which of this screen's warnings mean anything: a deployment with
+ * `marketStabilityEnabled` off cannot raise `MarketUnstable` however far the
+ * windows have diverged, and showing that warning anyway would be inventing a
+ * refusal. Check 1 has no switch and is always on.
+ */
+export type RiskParams = {
+  /** Forced true by the setter, so it can only read false on a deployment
+      nobody has configured. `riskParams()` reverts in that case rather than
+      returning zeros, which is why `riskParamsSet()` could be deleted. */
+  isConfigured: boolean;
+  /** The GATE's quoter, reached by CALL. */
+  quoter: Address;
+  /** The READINGS' quoter, reached by STATICCALL — a different contract, and
+      what every `…View` twin depends on. Optional; `0x0` means the `View`
+      readings revert while everything else works. */
+  viewQuoter: Address;
+  marketStabilityEnabled: boolean;
+  maxDeviationBps: number;
+  liquidationCoverageEnabled: boolean;
+  historicalLiquidityEnabled: boolean;
+  /** ⚠️ Replaced `minHistoricalLiquidity`, a FLOOR, and asks a different
+      question: not "is the pool deep enough" but "is its depth stable". Not
+      capped at 100% the way `maxDeviationBps` is — liquidity doubling IS
+      10_000 bps, which is a policy rather than a mistake. */
+  historicalLiquidityDeviationBps: number;
+};
+
+/**
+ * What `checkRisksView` said, decoded.
+ *
+ * ⚠️ **THIS REPLACED THE SCREEN'S OWN MIRROR OF CHECKS 2 AND 3, and that is the
+ * substantive change.** The page used to recompute both from `quoteTrailing` and
+ * a liquidity floor and compare them against the parameters itself — a mirror
+ * that agreed with the gate only by construction, and only for as long as
+ * nobody changed the gate. Somebody did: the depth check stopped being a floor
+ * and became a stability test, so the old mirror would now be answering a
+ * question the contract no longer asks, in the confident voice of a blocker.
+ *
+ * One `eth_call` per coin runs the real checks in the real order, and the FIRST
+ * failure it reports is the first one a borrow would hit. The deviation figures
+ * are still read separately from the oracle, but only to put a NUMBER in the
+ * sentence — never to decide whether to block.
+ *
+ * `ok` is necessary and not sufficient: these two checks are all-or-nothing and
+ * say nothing about any amount. The LTV rule and the inventory limits are
+ * outside them.
+ */
+export type RiskGate =
+  | { kind: "ok" }
+  /** A price is moving abnormally on one of the two pools. Clears on its own. */
+  | { kind: "marketUnstable" }
+  /** The $CB pool's DEPTH is moving abnormally — `LiquidityUnstable`. Nothing
+      the borrower can act on at any size, and it also clears on its own. */
+  | { kind: "liquidityUnstable" }
+  /** A pool cannot serve the two-hour read at all. An operator problem — grow
+      the observation buffer and wait — not a market one, and emphatically not
+      something trading fixes. */
+  | { kind: "history" }
+  | { kind: "uninitialised" }
+  /** `setRiskParams` has never run. Nothing works. */
+  | { kind: "unconfigured" }
+  | { kind: "unavailable" };
 
 export type CollateralToken = {
   address: Address;
@@ -38,9 +193,36 @@ export type CollateralToken = {
       repaying and adding collateral against it must stay reachable. */
   enabled: boolean;
   minCollateral: bigint;
-  /** What one whole token is worth in WETH wei, from the contract's own TWAP.
-      Carried on the token so every row can price itself without another read. */
+  /** The cToken/WETH pool that prices this coin and is the first hop of every
+      swap against it, and its fee tier. From `collateralConfigs`, so the pool the
+      screen prices against and the pool the contract routes through are one. */
+  pool: Address;
+  poolFee: number;
+  /**
+   * What one whole token is worth in WETH wei — at the oracle's MINIMUM of
+   * spot / 5m / 30m / 2h, because this is collateral and collateral is valued at
+   * the worst plausible reading of the last two hours.
+   *
+   * Carried on the token so every row can price itself without another read.
+   * Zero means "unknown", never "worthless"; `priceGap` says why.
+   */
   unitWeth: bigint;
+  /** Why `unitWeth` is zero, when it is. */
+  priceGap?: PriceGap;
+  /** Check 2's deviation figure on this coin's own pool, for the SENTENCE. See
+      `Market.cbUnstable` — the blocking decision is `gate`, never this. */
+  unstable?: Stability;
+  /**
+   * What `checkRisksView` said for this coin — the two market-wide checks, run
+   * by the contract rather than mirrored here. See `RiskGate`.
+   *
+   * Per coin even though one of the two checks is protocol-wide, because the
+   * call takes a cToken and prices that coin's pool alongside the CB pool. So a
+   * `marketUnstable` here can be either pool's fault and the remedy differs —
+   * which is why the sentence pairs it with `unstable` / `Market.cbUnstable` to
+   * say which one moved.
+   */
+  gate: RiskGate;
   bg: string;
   on: string;
 };
@@ -51,13 +233,23 @@ export type Market = {
    * What the lent token calls itself on chain.
    *
    * Read and kept rather than assumed. It now answers `CB` ("cyka blyat"), so it
-   * agrees with the `$CB` the site writes — but the deployment before this one
+   * agrees with the `$CB` the site writes — but a deployment before this one
    * answered `WN` ("Wewen") while the screen still said $CB, and the only reason
    * that was discoverable was this field. It stays for the next time the two
    * drift apart.
    */
   cbSymbol: string;
-  /** What one whole $CB is worth in WETH wei. */
+  /**
+   * What one whole $CB is worth in WETH wei — at the oracle's MAXIMUM of the
+   * four windows, because $CB is what a borrower OWES.
+   *
+   * ⚠️ Deliberately the opposite extreme from `CollateralToken.unitWeth`, and the
+   * asymmetry is the rule rather than an inconsistency: `windowMaxCB` values
+   * collateral at the minimum and debt at the maximum so that every disagreement
+   * between the windows resolves against the borrower. A screen that took the
+   * same number for both would show a healthier ratio than the one the contract
+   * enforces.
+   */
   cbUnitWeth: bigint;
   available: bigint;
   /**
@@ -76,20 +268,44 @@ export type Market = {
   positionDebtCap: bigint;
   /** The limit as basis points, for saying "20%" without hardcoding 20. */
   positionDebtCapBps: number;
-  /**
-   * Why $CB has no price, when the reason is the pool having gone quiet — the
-   * contract's own two figures out of `DegradedOracle`.
-   *
-   * Kept rather than discarded because the sentence built without them sent
-   * somebody to trade the pool three times to fix it, and no amount of trading
-   * of that size ever could: a V3 pool records an observation only when a swap
-   * moves the price out of its current tick, so a small trade satisfies the
-   * words "it needs a recent trade" and changes nothing the oracle can see.
-   * Saying the age, the limit and that condition is the difference between a
-   * message someone can act on and one that costs them gas.
-   */
-  cbPriceGap?: { age: number; max: number };
+  /** Why $CB has no price, when it has none. See `PriceGap`. */
+  cbPriceGap?: PriceGap;
   paused: boolean;
+
+  // --- the risk surface ----------------------------------------------------
+
+  /**
+   * Whether `setRiskParams` has ever run on this deployment.
+   *
+   * **False blocks everything**: opening, borrowing and withdrawing all revert
+   * `RiskParamsUnset` while it is. It was false on the PREVIOUS proxy for the
+   * whole time this site pointed at it, which is why the screen says so in words
+   * rather than presenting a form that cannot submit. It is true on this one.
+   *
+   * ⚠️ Derived from `riskParams()` REVERTING, not from a `riskParamsSet()` call
+   * — that function was deleted. The contract now fails closed at the reader:
+   * an unconfigured deployment reverts rather than handing back a struct of
+   * zeros, precisely because zeros would read as "a manager turned every
+   * optional check off" when the truth is "this does not work yet", and those
+   * two want opposite responses.
+   */
+  configured: boolean;
+  /** Undefined exactly when `configured` is false — there is nothing to read. */
+  risk?: RiskParams;
+  /** Total outstanding CB debt across every open position. A ledger, not a
+      derived figure: donations raise the balance without touching debt, and a
+      bad-debt close retires a loan that was never repaid. */
+  totalDebt: bigint;
+  /**
+   * Check 2 on the CB/WETH pool, for the SENTENCE only.
+   *
+   * Protocol-wide — every position prices its debt against that pool — but note
+   * what this is and is not: it is the deviation figure, read from the oracle so
+   * the screen can say "a 14% gap, past the 10% allowed". Whether to block is
+   * `RiskGate`'s answer, never this one.
+   */
+  cbUnstable?: Stability;
+
   collateral: CollateralToken[];
 };
 
@@ -98,13 +314,96 @@ export type Position = {
   cToken: Address;
   collateralAmount: bigint;
   debtCB: bigint;
+  /**
+   * The position's ratio, from `ltvView(positionId)` — debt as a fraction of
+   * `maxCB`, the same valuation the gate divides against.
+   *
+   * ⚠️ **THERE IS ONLY ONE RATIO NOW, AND THAT CLOSES A GAP THIS FILE USED TO
+   * CARRY IN WRITING.** There was a second, mirrored reading — `liquidationLtv`,
+   * priced in the borrower's favour — and the keeper's trigger compared against
+   * THAT while this one gated borrowing. Both it and `isLiquidatable` are gone
+   * from the implementation; `closeUsingCollateral` tests a liquidator with the
+   * same division this reports.
+   *
+   * So every risk figure on the Positions screen — the colour, the risk word,
+   * the "a 25% fall liquidates you" sentence and the 90 mark on every ruler —
+   * is now computed from the ratio that actually decides liquidation. It was
+   * computed from this one before too, which was SAFE (this is the higher of the
+   * two, so the screen said liquidation was nearer than it was) but not
+   * accurate. `health.ts` keeping ONE risk scale, which the handover note in
+   * `public/design/` insisted on, turns out to have been the right bet: nothing
+   * on the screen had to move.
+   *
+   * 0 reads as "unknown" to the row, which draws no bar rather than a green one.
+   */
   ltvBps: bigint;
 };
 
+
 const lending = { address: DEPLOYMENT.lending, abi: lendingAbi } as const;
+const oracle = { address: DEPLOYMENT.oracle, abi: oracleAbi } as const;
 
 /** One whole token, as an integer. */
 const unit = (decimals: number) => 10n ** BigInt(decimals);
+
+/** The four trailing prices, as the oracle hands them back. */
+type TrailingSet = { spot: bigint; twap5m: bigint; twap30m: bigint; twap2h: bigint };
+
+const trailingExtremes = (set: TrailingSet) => {
+  const all = [set.spot, set.twap5m, set.twap30m, set.twap2h];
+  return {
+    lowest: all.reduce((a, b) => (b < a ? b : a)),
+    highest: all.reduce((a, b) => (b > a ? b : a)),
+  };
+};
+
+/**
+ * `|value - baseline|` as basis points OF THE BASELINE, which is always the
+ * LONGER window of the pair — the same denominator `RiskChecks._deviationBps`
+ * uses, and the meaningful reading: how far has the fast number run from the
+ * slow one.
+ *
+ * A zero baseline cannot be divided by; a non-zero value against it is an
+ * infinite deviation, which is the fail-closed answer the contract gives too.
+ */
+const deviationBps = (value: bigint, baseline: bigint): number => {
+  if (baseline === 0n) return value === 0n ? 0 : Number.POSITIVE_INFINITY;
+  const diff = value > baseline ? value - baseline : baseline - value;
+  return Number((diff * 10_000n) / baseline);
+};
+
+/**
+ * The largest of the three adjacent gaps — `spot ↔ 5m`, `5m ↔ 30m`,
+ * `30m ↔ 2h` — which is the one that decides whether check 2 refuses.
+ *
+ * Adjacent rather than all-pairs, matching the contract: the windows are nested,
+ * so `spot ↔ 2h` is implied by the chain and adding it would double-count the
+ * same divergence.
+ */
+const worstDeviationBps = (set: TrailingSet) =>
+  Math.max(
+    deviationBps(set.spot, set.twap5m),
+    deviationBps(set.twap5m, set.twap30m),
+    deviationBps(set.twap30m, set.twap2h)
+  );
+
+/**
+ * Why a `quoteTrailing` failed, in the three terms `PriceGap` names.
+ *
+ * `OLD` is a bare string revert raised by Uniswap's own `observe`, not a custom
+ * error — there is no ABI entry that would decode it, so it is matched on the
+ * reason string. That is the common one and the only one with a remedy.
+ */
+function priceGapOf(e: unknown): PriceGap {
+  if (e instanceof BaseError) {
+    const revert = e.walk((err) => err instanceof ContractFunctionRevertedError);
+    if (revert instanceof ContractFunctionRevertedError) {
+      if (revert.reason === "OLD") return "history";
+      if (revert.data?.errorName === "UninitializedPool") return "uninitialised";
+    }
+  }
+  return "unavailable";
+}
 
 async function readMetadata(address: Address) {
   // Settled, not `all`: one token with a bytes32 symbol must not blank the list.
@@ -123,92 +422,188 @@ async function readMetadata(address: Address) {
   };
 }
 
+/**
+ * Decode a `checkRisksView` failure into the reason it actually gave.
+ *
+ * The revert IS the answer — see `RiskGate`. Four situations that a boolean
+ * would flatten into one `false`, each wanting a different sentence and a
+ * different remedy.
+ */
+function gateOf(e: unknown): RiskGate {
+  if (e instanceof BaseError) {
+    const revert = e.walk((err) => err instanceof ContractFunctionRevertedError);
+    if (revert instanceof ContractFunctionRevertedError) {
+      /* `OLD` is a bare string revert from Uniswap's own `observe`, not a custom
+         error — there is no ABI entry that could decode it, so it is matched on
+         the reason string. It is the common one and the only one with a remedy. */
+      if (revert.reason === "OLD") return { kind: "history" };
+      switch (revert.data?.errorName) {
+        case "MarketUnstable":
+          return { kind: "marketUnstable" };
+        case "LiquidityUnstable":
+          return { kind: "liquidityUnstable" };
+        case "UninitializedPool":
+          return { kind: "uninitialised" };
+        case "RiskParamsUnset":
+          return { kind: "unconfigured" };
+      }
+    }
+  }
+  return { kind: "unavailable" };
+}
+
 export async function loadMarket(): Promise<Market> {
-  const [tokens, available, paused, rawCbDecimals, cbSymbol, rawCapBps] = await Promise.all([
-    publicClient.readContract({ ...lending, functionName: "collateralTokens" }),
-    publicClient.readContract({ ...lending, functionName: "availableCB" }),
-    publicClient.readContract({ ...lending, functionName: "paused" }),
-    publicClient.readContract({ address: DEPLOYMENT.cb, abi: erc20Abi, functionName: "decimals" }),
-    publicClient
-      .readContract({ address: DEPLOYMENT.cb, abi: erc20Abi, functionName: "symbol" })
-      .catch(() => "???"),
-    /* An implementation without this constant is one without the cap, so the
-       fallback is "no limit" rather than a guess at one — 10_000 bps of the
-       inventory is exactly the liquidity check that was already there. */
-    publicClient
-      .readContract({ ...lending, functionName: "MAX_POSITION_DEBT_BPS" })
-      .catch(() => 10_000n),
-  ]);
+  const [tokens, available, paused, rawCbDecimals, cbSymbol, rawCapBps, rawRisk, totalDebt, cbPool] =
+    await Promise.all([
+      publicClient.readContract({ ...lending, functionName: "collateralTokens" }),
+      publicClient.readContract({ ...lending, functionName: "availableCB" }),
+      publicClient.readContract({ ...lending, functionName: "paused" }),
+      publicClient.readContract({ address: DEPLOYMENT.cb, abi: erc20Abi, functionName: "decimals" }),
+      publicClient
+        .readContract({ address: DEPLOYMENT.cb, abi: erc20Abi, functionName: "symbol" })
+        .catch(() => "???"),
+      /* An implementation without this constant is one without the cap, so the
+         fallback is "no limit" rather than a guess at one — 10_000 bps of the
+         inventory is exactly the liquidity check that was already there. */
+      publicClient
+        .readContract({ ...lending, functionName: "MAX_POSITION_DEBT_BPS" })
+        .catch(() => 10_000n),
+      /* ⚠️ ALLOWED TO FAIL, AND THE FAILURE IS THE ANSWER. `riskParamsSet()` is
+         gone; `riskParams()` reverts `RiskParamsUnset` on a deployment nobody
+         has configured rather than returning a struct of zeros. So `undefined`
+         here means "not configured yet", which is a different thing from "every
+         optional check is switched off" — and the zero struct the old function
+         would have handed back is indistinguishable from the second. Failing
+         closed at the reader is the same choice the gate makes. */
+      publicClient.readContract({ ...lending, functionName: "riskParams" }).catch(() => undefined),
+      publicClient.readContract({ ...lending, functionName: "totalDebtCB" }),
+      /* The CB/WETH pool read off the lending contract rather than off the
+         manifest. `CBOracle` prices whatever pool it is handed, so handing it one
+         from a constant would be the exact drift the mirror warning is about. */
+      publicClient.readContract({ ...lending, functionName: "cbPool" }),
+    ]);
+
   const cbDecimals = Number(rawCbDecimals);
   const positionDebtCapBps = Number(rawCapBps);
   // Truncating division, matching the contract's `FullMath.mulDiv` — the
   // stricter side, so a Max computed from it is one the contract accepts.
   const positionDebtCap = (available * rawCapBps) / 10_000n;
 
+  const risk: RiskParams | undefined = rawRisk ? { ...rawRisk } : undefined;
+  const configured = !!risk?.isConfigured;
+
   /**
-   * Zero when $CB cannot be priced, rather than an exception that takes the
-   * screen with it.
+   * The $CB price, and check 2's deviation figure for the CB pool, out of one
+   * read.
    *
-   * This read fails for a reason that has nothing to do with the site being
-   * wrong: a Uniswap V3 pool only records an observation when somebody trades
-   * it, and `TwapOracle.consult` rejects a newest observation older than a
-   * quarter of the window. So a quiet hour in the CB/WETH pool — 3179 seconds
-   * against a 900-second limit, observed on chain — makes `quoteCBInWeth` revert
-   * `DegradedOracle` while every other fact on this page is still true and worth
-   * showing: the coin roster, which of them are enabled, the inventory, the
-   * minimums.
+   * Zero rather than an exception that takes the screen with it: a pool that
+   * cannot be priced makes borrowing impossible and leaves every other fact on
+   * this page true and worth showing — the coin roster, which of them are
+   * enabled, the inventory, the minimums. Zero is already the codebase's answer
+   * to "no price": `valueInWeth` and `borrowForLtv` both return 0 for it, so
+   * amounts read as unknown instead of as wrong.
    *
-   * Zero is already the codebase's answer to "no price": `valueInWeth` and
-   * `borrowForLtv` both return 0 for it, so amounts read as unknown instead of
-   * as wrong. What must not happen is a page that says nothing at all because
-   * one of its numbers is temporarily unavailable.
+   * The MAXIMUM of the four windows, because $CB is the debt. See `cbUnitWeth`.
    */
-  let cbPriceGap: Market["cbPriceGap"];
+  let cbPriceGap: PriceGap | undefined;
+  let cbUnstable: Stability | undefined;
   const cbUnitWeth = await publicClient
-    .readContract({ ...lending, functionName: "quoteCBInWeth", args: [unit(cbDecimals)] })
+    .readContract({
+      ...oracle,
+      functionName: "quoteTrailing",
+      args: [cbPool, unit(cbDecimals), DEPLOYMENT.cb, DEPLOYMENT.weth],
+    })
+    .then((set) => {
+      if (risk?.marketStabilityEnabled) {
+        const worstBps = worstDeviationBps(set);
+        if (worstBps > risk.maxDeviationBps)
+          cbUnstable = { worstBps, maxBps: risk.maxDeviationBps };
+      }
+      return trailingExtremes(set).highest;
+    })
     .catch((e) => {
-      cbPriceGap = oracleGap(e);
+      cbPriceGap = priceGapOf(e);
       return 0n;
     });
+
+  /* ⚠️ THE CB POOL'S DEPTH IS NO LONGER MEASURED HERE, and the read that used to
+     do it was deleted rather than rescaled. It compared `minTrailingLiquidity`
+     against `minHistoricalLiquidity`, a FLOOR — and the contract's depth check
+     is a STABILITY test now, comparing live↔5m↔30m↔2h against a tolerance. The
+     two ask different questions and a floor could never see the thing this is
+     aimed at: the harmonic mean the accumulator produces moves 0.3% for a
+     one-second spike UP and by a factor of thirty million for a one-second dip,
+     so a floor only ever stopped just-in-time liquidity indirectly. Keeping the
+     old comparison against the new parameter would have been a blocker
+     confidently answering a question nobody asks. `checkRisksView` below is the
+     replacement, and it is the gate rather than a mirror of it. */
 
   const collateral = (
     await Promise.all(
       tokens.map(async (address): Promise<CollateralToken> => {
-        const [meta, cfg] = await Promise.all([
+        const [meta, cfg, gate] = await Promise.all([
           readMetadata(address),
           publicClient.readContract({ ...lending, functionName: "collateralConfigs", args: [address] }),
+          /* The two market-wide checks, run by the contract, for this coin's
+             pool and the CB pool together. One `eth_call` — it quotes nothing,
+             so viem folds it into the multicall batch with everything else on
+             this refresh. */
+          publicClient
+            .readContract({ ...lending, functionName: "checkRisksView", args: [address] })
+            .then((): RiskGate => ({ kind: "ok" }))
+            .catch(gateOf),
         ]);
-        const [, , enabled, minCollateralAmount] = cfg;
+        const [pool, poolFee, enabled, minCollateralAmount] = cfg;
+
         /* Priced here, once per refresh, rather than on demand per keystroke.
            `quoteAtTick` is a mulDiv and so linear in the amount, which is what
            makes a unit price scalable to any amount locally — the alternative
-           was an RPC round trip for every pixel of the ruler. */
+           was an RPC round trip for every pixel of the ruler.
+
+           The MINIMUM of the four windows, because this is collateral. */
+        let priceGap: PriceGap | undefined;
+        let unstable: Stability | undefined;
         const unitWeth = await publicClient
           .readContract({
-            ...lending,
-            functionName: "quoteCollateralInWeth",
-            args: [address, unit(meta.decimals)],
+            ...oracle,
+            functionName: "quoteTrailing",
+            args: [pool, unit(meta.decimals), address, DEPLOYMENT.weth],
+          })
+          .then((set) => {
+            if (risk?.marketStabilityEnabled) {
+              const worstBps = worstDeviationBps(set);
+              if (worstBps > risk.maxDeviationBps)
+                unstable = { worstBps, maxBps: risk.maxDeviationBps };
+            }
+            return trailingExtremes(set).lowest;
           })
           // A token the oracle will not price is still listed, still repayable,
           // and simply has no value to show. Zero is the "unknown" here and
           // every caller treats it as such rather than as "worthless".
-          .catch(() => 0n);
+          .catch((e) => {
+            priceGap = priceGapOf(e);
+            return 0n;
+          });
+
         const listed = rosterEntry(meta.symbol);
         return {
           address,
           ...meta,
           /* The roster wins over the token where the design has an opinion, for
-             the ticker as well as the name. On this deployment the chain says
-             LITTLEJOHN, CashDog, TENDIES and YOLO; the design says JOHN,
-             CASHDOG, Tendies and Yolo. The address is the identity — the ticker
-             is copy, and the chain is not where copy is decided. */
+             the ticker as well as the name. The address is the identity — the
+             ticker is copy, and the chain is not where copy is decided. */
           symbol: listed?.sym ?? meta.symbol,
           name: listed?.name ?? meta.name,
           /** What the token itself answers, kept for the record. */
           onChainSymbol: meta.symbol,
           enabled,
           minCollateral: minCollateralAmount,
+          pool,
+          poolFee: Number(poolFee),
           unitWeth,
+          priceGap,
+          unstable,
+          gate,
           ...coinColour(meta.symbol),
         };
       })
@@ -224,32 +619,18 @@ export async function loadMarket(): Promise<Market> {
     positionDebtCapBps,
     cbPriceGap,
     paused,
+    configured,
+    risk,
+    totalDebt,
+    cbUnstable,
     collateral,
   };
 }
 
 /**
- * The two figures out of a `DegradedOracle` revert: how old the pool's newest
- * observation is, and the oldest the contract will accept.
- *
- * `undefined` for anything else, including `StaleOracle` — that one means the
- * pool's history does not span the window at all, which is a different fault
- * with a different remedy (`increaseObservationCardinalityNext`, not a trade)
- * and must not be described as a quiet pool.
- */
-function oracleGap(e: unknown): { age: number; max: number } | undefined {
-  if (!(e instanceof BaseError)) return undefined;
-  const revert = e.walk((err) => err instanceof ContractFunctionRevertedError);
-  if (!(revert instanceof ContractFunctionRevertedError)) return undefined;
-  if (revert.data?.errorName !== "DegradedOracle") return undefined;
-  const [age, max] = (revert.data.args ?? []) as readonly unknown[];
-  return { age: Number(age ?? 0), max: Number(max ?? 0) };
-}
-
-/**
  * What an amount of a token is worth, in WETH wei.
  *
- * WETH and not dollars. The contract prices everything through Uniswap TWAPs
+ * WETH and not dollars. The contract prices everything through Uniswap pools
  * against WETH and there is no USD feed anywhere in it, so the sub-values under
  * each field are denominated in the unit the protocol actually thinks in. The
  * design prototype shows "$ 15,398" there; a dollar figure on this page would be
@@ -260,12 +641,27 @@ export const valueInWeth = (amount: bigint, decimals: number, unitWeth: bigint) 
 
 /**
  * The ratio the contract would compute for a hypothetical position, as a
- * percentage.
+ * percentage — check 1, mirrored.
  *
  * Scaled from unit prices rather than quoting each amount: `quoteAtTick` is a
  * `mulDiv` and so linear in the amount, which is the difference between a ruler
  * that moves and one that fires an RPC call per pixel. Returns 0 with no debt
  * and 0 with no collateral value — the caller has nothing to draw either way.
+ *
+ * It lands on `windowMaxCB` to within a wei of rounding, and that is true by
+ * construction rather than by luck: the two unit prices it multiplies are the
+ * same extremes the contract takes — collateral at the MINIMUM of the four
+ * trailing windows, $CB at the MAXIMUM — read from the same library through
+ * `CBOracle`. Feed it a `unitWeth` taken from the wrong end and it will report a
+ * number the gate does not agree with, which is the only way this can go wrong.
+ *
+ * ⚠️ **IT MIRRORS ONE LEG OF TWO.** `maxCB` is the minimum of the window leg this
+ * scales and an executable quote that pays both pool fees and the price impact of
+ * the size — so `windowMaxCB >= maxCB` always, and this ratio can read UNDER what
+ * the gate computes whenever the pool is too thin to sell the position through.
+ * The two agree on today's collateral at small sizes and diverge as the amount
+ * grows, which is exactly the case a ruler cannot draw. Use it to DRAW, and
+ * `useBorrowLimit` to size.
  */
 export function ltvPercentFor(
   collateralWei: bigint,
@@ -288,10 +684,17 @@ export function ltvPercentFor(
  * is a ratio, so dragging it can only change one side, and which side depends on
  * whether you arrived saying "I am locking this much" or "I want this much $CB".
  *
- * Both legs round in the borrower's favour by accident of the contract's own
- * rounding — collateral value is quoted down, $CB value up — so a borrow sized
- * here lands under what the contract computes, never over. `UI_MAX_LTV` leaves
- * the headroom and the simulate before the write is what actually proves it.
+ * Both legs are quoted at the extreme the contract itself uses — collateral at
+ * the oracle's minimum, $CB at its maximum — so a borrow sized here lands on
+ * what the contract computes rather than under it, and the wei of rounding
+ * between them can fall either way. `UI_MAX_LTV` is what leaves the headroom for
+ * that, and the simulate before the write is what actually proves it.
+ *
+ * ⚠️ SIZING A MAX FROM THIS IS NOT ENOUGH. It inverts the WINDOW leg of the
+ * valuation and that leg only; `maxCB` is the minimum of it and an executable
+ * quote, which is non-linear in the amount and can bind under it. A "Max" from
+ * here alone is a number the simulate can refuse, which is the one thing a Max
+ * button must never be. See `useBorrowLimit`.
  */
 export function borrowForLtv(
   collateralWei: bigint,
@@ -422,9 +825,27 @@ export function usePositions(account?: Address): Loaded<Position[]> {
       });
       return Promise.all(
         ids.map(async (id): Promise<Position> => {
+          /* ⚠️ ONE RATIO, NOT TWO. `liquidationLtv` and `isLiquidatable` are
+             gone from the implementation — the mirrored reading that used to
+             gate a keeper was deleted and `closeUsingCollateral` now tests a
+             liquidator with the same division `ltv` reports. Calling either
+             here would be the silent failure this repo keeps meeting: a proxy
+             accepts a call to a selector its implementation lacks and reverts
+             with nothing to read.
+
+             `ltvView` rather than `ltv`: same number, but `view`, so viem folds
+             every position's ratio into the multicall batch instead of one
+             simulate each. It is allowed to fail — it reads pools, and a pool
+             that cannot serve two hours reverts `OLD`, which must not blank a
+             position: the exits that need no price at all (`repay`,
+             `addCollateral`, `closeUsingCollateral`) are exactly the ones a
+             borrower needs reachable in that state. 0 reads as "unknown" to the
+             row, which draws no bar rather than a green one. */
           const [[, cToken, collateralAmount, debtCB], ltv] = await Promise.all([
             publicClient.readContract({ ...lending, functionName: "positions", args: [id] }),
-            publicClient.readContract({ ...lending, functionName: "ltvBps", args: [id] }),
+            publicClient
+              .readContract({ ...lending, functionName: "ltvView", args: [id] })
+              .catch(() => 0n),
           ]);
           return { id, cToken, collateralAmount, debtCB, ltvBps: ltv };
         })
@@ -448,6 +869,352 @@ export function usePositions(account?: Address): Loaded<Position[]> {
     loading: !!key && !sameAccount,
     refresh: useCallback(() => setTick((t) => t + 1), []),
   };
+}
+
+// ---------------------------------------------------------------------------
+// Sizing a borrow: arithmetic on the contract's own valuation
+// ---------------------------------------------------------------------------
+
+/**
+ * The largest ADDITIONAL borrow this collateral supports, and which limit says
+ * so.
+ *
+ * ⚠️ **THIS USED TO BE `CBLendingLens.maxBorrow` AND IT IS ARITHMETIC AGAIN.**
+ * That is not a simplification for its own sake — the shape of the rule changed
+ * underneath it. There used to be five checks, and executable liquidation
+ * coverage was a SEPARATE gate that quoted the real sale route through QuoterV2:
+ * non-linear in the amount, able to bind far below 80%, and invisible to
+ * anything on this side. Inverting five checks needed a contract, so there was
+ * one.
+ *
+ * There are three checks now and only one of them is about an amount. The
+ * coverage quote did not go away — it became a LEG of `maxCB`, which is the
+ * single valuation the gate divides against. So the entire entry rule is
+ * `debtCB <= maxCB(cToken, collateral) * MAX_LTV_BPS / BPS`, and asking `maxCB`
+ * for its number and multiplying is not an approximation of the gate: it is the
+ * gate's own two operands. **No lens can beat that, and one compiled from a
+ * different commit is strictly worse** — the old one still answers in terms of
+ * `byCoverage` and `byGlobalDebt`, two limits this contract does not have.
+ *
+ * The other two checks are all-or-nothing and are not in here at all; they
+ * refuse one wei as readily as a million, so there is no quantity to solve for.
+ * `RiskGate` reports them separately and the screen blocks on them in their own
+ * right. A figure from here means "the most that would be allowed, ONCE the
+ * market lets you borrow at all".
+ */
+export type BorrowLimit = {
+  /** The answer: the smallest of the three below. */
+  maxBorrowCB: bigint;
+  /** `maxCB * MAX_LTV_BPS / BPS`, less what is already owed. Both legs of the
+      valuation are in here, the executable one included. */
+  byLtv: bigint;
+  /** What the desk actually holds. */
+  byInventory: bigint;
+  /** `MAX_POSITION_DEBT_BPS` of the inventory, less what is already owed. */
+  byPositionCap: bigint;
+};
+
+/** Which of the three is binding — for saying WHY a Max is what it is. */
+export type BorrowLimitReason = "ltv" | "inventory" | "positionCap";
+
+/**
+ * Which limit produced `maxBorrowCB`.
+ *
+ * `maxBorrowCB` IS the minimum of the three, so equality is the test — there is
+ * no arithmetic here, only a choice of which to name when more than one is tied.
+ * Most-surprising first: the two inventory limits are facts about the desk that
+ * nothing else on the page hints at, while `ltv` is the limit the ruler is
+ * already drawing and naming it adds nothing the visitor cannot see.
+ */
+export function bindingLimit(limit: BorrowLimit): BorrowLimitReason {
+  const m = limit.maxBorrowCB;
+  if (limit.byPositionCap === m) return "positionCap";
+  if (limit.byInventory === m) return "inventory";
+  return "ltv";
+}
+
+/**
+ * A boundary figure, shaded by `SAFETY_BPS` so it is a number that actually goes
+ * through.
+ *
+ * ⚠️ **THE CONTRACT ANSWERS ON THE BOUNDARY, DELIBERATELY.** `maxCB * 80%` is
+ * the largest debt `_requireRiskChecksPass` accepts and one wei past it reverts.
+ * That is the right behaviour for the contract and the wrong number for a
+ * button, because the two calls are not in the same block: between the
+ * `eth_call` that sizes a Max and the `openPosition` that spends it, any trade
+ * on either pool moves the answer — and half of those moves are the wrong way.
+ * The executable leg makes that sharper than it used to be, since it reads live
+ * pool state rather than a trailing average.
+ *
+ * So the same shading the ratio already gets (`UI_MAX_LTV` is `MAX_LTV` less
+ * this) is applied here, for the same reason and by the same constant. A quarter
+ * of one percent is far more than the drift over a few blocks and invisible on a
+ * figure nobody reads to four decimals.
+ *
+ * ⚠️ SHADE THE OFFER, NOT THE RULE. This belongs on what a Max button FILLS IN.
+ * It must not be used to decide whether a typed amount is refused — that check
+ * is against the contract's real limit, or the screen blocks borrows the
+ * contract would have taken.
+ */
+export const shadeForSafety = (amount: bigint) =>
+  (amount * BigInt(10_000 - SAFETY_BPS)) / 10_000n;
+
+const sub = (a: bigint, b: bigint) => (a > b ? a - b : 0n);
+const min3 = (a: bigint, b: bigint, c: bigint) => (a < b ? (a < c ? a : c) : b < c ? b : c);
+
+/**
+ * The three limits, given the contract's valuation and the desk's figures.
+ *
+ * Kept apart from the reads so it is testable and so both hooks below share one
+ * copy of the arithmetic — the opening form and a position's Borrow tab must
+ * not disagree about what the cap is.
+ *
+ * ⚠️ `MAX_LTV_BPS` and `MAX_POSITION_DEBT_BPS` are the contract's own constants,
+ * read on the market poll rather than written down, and the divisions truncate
+ * exactly as `FullMath.mulDiv` does — so these land ON the contract's figure
+ * rather than a rounding above it.
+ */
+function borrowLimitFrom({
+  maxCB,
+  existingDebtCB,
+  available,
+  positionDebtCap,
+}: {
+  maxCB: bigint;
+  existingDebtCB: bigint;
+  available: bigint;
+  positionDebtCap: bigint;
+}): BorrowLimit {
+  // The ceiling is on the position's TOTAL debt, so what is borrowable now is
+  // that ceiling less what is already owed. Same for the concentration cap.
+  const byLtv = sub((maxCB * BigInt(MAX_LTV * 100)) / 10_000n, existingDebtCB);
+  const byPositionCap = sub(positionDebtCap, existingDebtCB);
+  const byInventory = available;
+  return {
+    maxBorrowCB: min3(byLtv, byInventory, byPositionCap),
+    byLtv,
+    byInventory,
+    byPositionCap,
+  };
+}
+
+/**
+ * The most $CB this collateral could borrow right now, valued by the contract.
+ *
+ * ⚠️ **`maxCB` IS AN `eth_call`, NOT A WRITE**, even though the function is
+ * `nonpayable`. Its executable leg goes through QuoterV2, which quotes by
+ * executing the swap and reverting with the result, so nothing that routes
+ * through it can be `view` and every caller inherits that. `simulateContract`
+ * runs it against real state and throws the state away. Nothing here may ever
+ * reach `writeContract`.
+ *
+ * ⚠️ **THE NON-`view` ONE ON PURPOSE, THOUGH `maxCBView` EXISTS AND BATCHES.**
+ * This is the number behind a Max button, so it is read through the same quoter
+ * the gate itself calls rather than through `viewQuoter` — which is optional,
+ * validated nowhere, and a different contract. The two agreed to the wei when
+ * checked, and if they ever stop, the one that must be right is the gate's.
+ *
+ * Debounced, because the collateral amount changes per keystroke and each call
+ * walks real ticks in two pools. 400ms is long enough that typing an amount
+ * costs one call rather than eight, and short enough that the Max is right by
+ * the time a hand reaches it.
+ *
+ * It fails for ordinary reasons that are not faults: `InvalidPool` before an
+ * admin whitelists the coin, `RiskParamsUnset` before one configures the checks,
+ * and `OLD` from a pool without two hours of history. All of those are
+ * conditions the market poll already knows about and says better, so this
+ * reports `undefined` and lets the screen's own blockers do the talking rather
+ * than putting a second, worse sentence next to them.
+ */
+export function useBorrowLimit(
+  cToken?: Address,
+  collateralAmount?: bigint,
+  existingDebtCB = 0n,
+  market?: Pick<Market, "available" | "positionDebtCap">
+): { limit?: BorrowLimit; loading: boolean } {
+  const [entry, setEntry] = useState<Stamped<BorrowLimit>>();
+  const key =
+    cToken && collateralAmount !== undefined && collateralAmount > 0n && market
+      ? `${cToken}:${collateralAmount}:${existingDebtCB}:${market.available}:${market.positionDebtCap}`
+      : undefined;
+
+  useEffect(() => {
+    if (!key || !cToken || collateralAmount === undefined || !market) return;
+    let live = true;
+    const timer = window.setTimeout(() => {
+      publicClient
+        .simulateContract({ ...lending, functionName: "maxCB", args: [cToken, collateralAmount] })
+        .then(({ result }) => {
+          if (!live) return;
+          setEntry({
+            key,
+            data: borrowLimitFrom({
+              maxCB: result,
+              existingDebtCB,
+              available: market.available,
+              positionDebtCap: market.positionDebtCap,
+            }),
+          });
+        })
+        /* Deliberately silent — see the note above. The reasons this fails are
+           conditions the market poll reports in full sentences. */
+        .catch(() => live && setEntry({ key }));
+    }, 400);
+    return () => {
+      live = false;
+      window.clearTimeout(timer);
+    };
+  }, [key, cToken, collateralAmount, existingDebtCB, market]);
+
+  /* Stamped on every input with no tick to relax: a borrow limit for a different
+     amount is not stale, it is wrong, and it is the number behind a Max button.
+     Better to show none for 400ms than the previous coin's. */
+  const current = settled(entry, key);
+  return { limit: current?.data, loading: !!key && !current };
+}
+
+/**
+ * The same question for an OPEN position — the Max on a position's Borrow tab.
+ *
+ * Reads the position's collateral and debt ON CHAIN at the block it runs in
+ * rather than taking this page's copy, which is up to thirty seconds old. That
+ * matters most here, where the concentration cap is measured against an
+ * inventory every other loan is also drawing down.
+ */
+export function usePositionBorrowLimit(
+  positionId?: bigint,
+  market?: Pick<Market, "available" | "positionDebtCap">
+): { limit?: BorrowLimit; loading: boolean } {
+  const [entry, setEntry] = useState<Stamped<BorrowLimit>>();
+  const key =
+    positionId !== undefined && market
+      ? `${positionId}:${market.available}:${market.positionDebtCap}`
+      : undefined;
+
+  useEffect(() => {
+    if (!key || positionId === undefined || !market) return;
+    let live = true;
+    (async () => {
+      const [, cToken, collateralAmount, debtCB] = await publicClient.readContract({
+        ...lending,
+        functionName: "positions",
+        args: [positionId],
+      });
+      const { result } = await publicClient.simulateContract({
+        ...lending,
+        functionName: "maxCB",
+        args: [cToken, collateralAmount],
+      });
+      return borrowLimitFrom({
+        maxCB: result,
+        existingDebtCB: debtCB,
+        available: market.available,
+        positionDebtCap: market.positionDebtCap,
+      });
+    })()
+      .then((data) => live && setEntry({ key, data }))
+      .catch(() => live && setEntry({ key }));
+    return () => {
+      live = false;
+    };
+  }, [key, positionId, market]);
+
+  const current = settled(entry, key);
+  return { limit: current?.data, loading: !!key && !current };
+}
+
+/**
+ * The most collateral a position could withdraw and still clear the LTV rule.
+ *
+ * ⚠️ **THIS CANNOT BE DIVISION, AND THE CONTRACT SUPPLIES THE INVERSE FOR
+ * EXACTLY THAT REASON.** `maxCB` is the minimum of two legs and they invert
+ * differently. The window leg is `mulDiv` and so linear — halve the collateral
+ * and you halve the value, so the collateral needed for a given debt is one
+ * division. The executable leg walks real ticks and is concave in the amount:
+ * there is no arithmetic inverse of it at all, and dividing anyway understates
+ * what the position must keep, which is the direction that hands somebody a
+ * withdrawal the simulate then refuses.
+ *
+ * `maxCollateralForExactOutput` asks the quoter the question backwards instead —
+ * "what must be SOLD to raise exactly this much $CB" — and the contract's own
+ * note pins it as the exact inverse of `maxCBForExactInput`, the same curve in
+ * the same direction. So the collateral this position must keep is the LARGER of
+ * the two inversions, and what is left over is withdrawable.
+ *
+ * The target is `debt / MAX_LTV`, rounded UP: that is the value the remaining
+ * collateral has to carry, and rounding it down would leave the position one wei
+ * over the line.
+ *
+ * A full withdrawal can never pass — zero collateral prices to an infinite ratio
+ * — so this is always short of the whole balance. Reclaiming everything goes
+ * through Repay or Close.
+ */
+export function useWithdrawLimit(positionId?: bigint): { max?: bigint; loading: boolean } {
+  const [entry, setEntry] = useState<Stamped<bigint>>();
+  const key = positionId?.toString();
+
+  useEffect(() => {
+    if (!key || positionId === undefined) return;
+    let live = true;
+    (async () => {
+      const [, cToken, collateralAmount, debtCB] = await publicClient.readContract({
+        ...lending,
+        functionName: "positions",
+        args: [positionId],
+      });
+      if (debtCB === 0n) return collateralAmount;
+
+      // The value the remaining collateral must still carry. Rounds up.
+      const needed = (debtCB * 10_000n + BigInt(MAX_LTV * 100) - 1n) / BigInt(MAX_LTV * 100);
+
+      const [windowValue, coverageOn] = await Promise.all([
+        // Linear, so one reading inverts by proportion: the fraction of today's
+        // collateral whose window value is `needed`.
+        publicClient.readContract({
+          ...lending,
+          functionName: "windowMaxCB",
+          args: [cToken, collateralAmount],
+        }),
+        /* ⚠️ ASKED, NOT ASSUMED. `maxCollateralForExactOutput` quotes whatever it
+           is given regardless of `liquidationCoverageEnabled` — that switch
+           governs whether the VALUATION consults the executable leg, not whether
+           the quote can be asked for. So on a deployment with the leg switched
+           off, inverting it anyway would make every withdrawal smaller than the
+           contract allows, for a rule that is not running. */
+        publicClient
+          .readContract({ ...lending, functionName: "riskParams" })
+          .then((p) => p.liquidationCoverageEnabled)
+          .catch(() => false),
+      ]);
+
+      const byExecutable = coverageOn
+        ? await publicClient
+            .simulateContract({
+              ...lending,
+              functionName: "maxCollateralForExactOutput",
+              args: [cToken, needed],
+            })
+            .then(({ result }) => result)
+            .catch(() => 0n)
+        : 0n;
+
+      const byWindow =
+        windowValue > 0n
+          ? (collateralAmount * needed + windowValue - 1n) / windowValue
+          : collateralAmount;
+
+      const keep = byWindow > byExecutable ? byWindow : byExecutable;
+      return keep >= collateralAmount ? 0n : collateralAmount - keep;
+    })()
+      .then((data) => live && setEntry({ key, data }))
+      .catch(() => live && setEntry({ key }));
+    return () => {
+      live = false;
+    };
+  }, [key, positionId]);
+
+  const current = settled(entry, key);
+  return { max: current?.data, loading: !!key && !current };
 }
 
 // ---------------------------------------------------------------------------
@@ -620,10 +1387,31 @@ export function describeBorrowError(
 ): string | undefined {
   if (e instanceof BaseError) {
     const revert = e.walk((err) => err instanceof ContractFunctionRevertedError);
-    if (revert instanceof ContractFunctionRevertedError && revert.data?.errorName === "PositionDebtCapExceeded") {
-      const [newDebt, cap] = (revert.data.args ?? []) as readonly unknown[];
-      if (typeof newDebt === "bigint" && typeof cap === "bigint")
-        return `One loan may owe at most ${formatAmount(cap, cbDecimals)} ${cbSymbol} — a share of what the desk holds — and this would put it at ${formatAmount(newDebt, cbDecimals)} ${cbSymbol}. Borrow less, or open a second position for the rest.`;
+    if (revert instanceof ContractFunctionRevertedError) {
+      const args = (revert.data?.args ?? []) as readonly unknown[];
+      const cb = (v: unknown) => (typeof v === "bigint" ? formatAmount(v, cbDecimals) : undefined);
+
+      switch (revert.data?.errorName) {
+        case "PositionDebtCapExceeded": {
+          const [newDebt, cap] = [cb(args[0]), cb(args[1])];
+          if (newDebt && cap)
+            return `One loan may owe at most ${cap} ${cbSymbol} — a share of what the desk holds — and this would put it at ${newDebt} ${cbSymbol}. Borrow less, or open a second position for the rest.`;
+          break;
+        }
+        /* ⚠️ TWO CASES WERE DELETED HERE, NOT MOVED.
+           `InsufficientLiquidationCoverage` and `GlobalDebtCapExceeded` name
+           checks this contract no longer has: the executable coverage test is a
+           LEG of `maxCB` now and any failure of it arrives as `LtvTooHigh`, and
+           the protocol-wide debt ceiling was removed outright along with
+           `maxTotalDebtCB`. Their sentences were good ones — "that is the pool's
+           depth rather than the price, and locking more of the same coin makes
+           the sale bigger" was the most useful thing on this screen — which is
+           exactly why leaving them in would be worse than dropping them: they
+           would be told confidently, about a mechanism that is not there, to
+           somebody who would then act on them. Same call this repo made when
+           `StaleOracle` and `DegradedOracle` went with the oracle that raised
+           them. */
+      }
     }
   }
   return describeError(e);
@@ -640,6 +1428,83 @@ export function describeBorrowError(
  * is an answer, not an error, and putting a red box under it teaches people
  * their own choices are faults.
  */
+/**
+ * The `require`-string reverts this protocol's dependencies actually raise.
+ *
+ * None of these are CBLending's own. They come from Uniswap's pool, its
+ * `TransferHelper` and SwapRouter02, all of which predate custom errors and
+ * still revert with short strings — so they carry no ABI entry, cannot be added
+ * to one, and arrive as `Error(string)` with the text in the arguments. Matching
+ * on the text is the only thing available, which is why the strings are written
+ * out here rather than decoded.
+ *
+ * They are worth translating because several are ordinary outcomes of what this
+ * screen does, not exotic faults. `Too little received` is a levered open whose
+ * fill came in under the floor `loop.ts` derived — the single most likely way a
+ * leverage transaction fails, and "Error" told the visitor nothing about it.
+ *
+ * Anything not listed still returns the string itself. A cryptic three-letter
+ * code is poor, but it is something the visitor can search for and quote to us,
+ * where the word "Error" is not.
+ */
+function describeStringRevert(reason: string): string {
+  switch (reason) {
+    /* Uniswap's `observe` cannot reach back as far as it was asked to: the
+       pool's buffer does not span two hours past its anchor. The remedy is
+       `increaseObservationCardinalityNext` and then WAITING — a span is not
+       shortened by volume — which is why this names an admin instead of
+       suggesting a trade. The last time this site described an oracle fault as
+       something a swap would fix, somebody traded a pool three times for
+       nothing. */
+    case "OLD":
+      return "That pool does not have two hours of price history yet, which is the window the contract averages over. An admin has to grow its observation buffer, and it then takes hours to fill — trading will not shorten it.";
+    /* SwapRouter02, exact-INPUT: the swap delivered less than `amountOutMinimum`.
+       On this site that is the levered open, whose floor is derived in
+       `openLeveragedSteps` from the expected buy less the pool fees and
+       `SLIPPAGE_BPS`. Nothing was spent — the whole transaction reverted — so
+       the honest advice is to retry or ask for less leverage, both of which
+       shrink the buy and its impact. */
+    case "Too little received":
+      return "The buy filled worse than the floor this page set, so the whole thing was called off and nothing was spent. The pool moved, or the trade was large enough to move it. Try again, or use a smaller multiple.";
+    /* SwapRouter02, exact-OUTPUT: the swap needed more input than
+       `amountInMaximum`. That is `closeUsingCollateral` against the floor the
+       visitor chose; `describeCloseError` says it better because it knows which
+       loan, and this is the fallback for anything that reaches here instead. */
+    case "Too much requested":
+      return "Closing now would spend more collateral than the floor you set, so nothing happened. Re-quote, or allow a wider tolerance.";
+    case "Transaction too old":
+      return "This transaction sat too long before it was mined and the contract refused it. Nothing was spent — send it again.";
+    /* TransferHelper. `STF` is a failed `transferFrom`, which on this site means
+       the approval did not land or was spent by something else in between. */
+    case "STF":
+      return "The contract could not take the coin from this wallet — the approval did not land, or something else spent it first. Try again; the approval step runs before the loan.";
+    case "ST":
+      return "The token transfer was refused by the coin's own contract.";
+    /* Pool-level codes. `LOK` is a pool mid-callback, which resolves on its own;
+       `SPL` and the two amount codes mean the pool could not serve the trade at
+       all, which for a memecoin pool is almost always depth. */
+    case "LOK":
+      return "That pool was busy with another trade in the same moment. Nothing happened — try again.";
+    case "SPL":
+    case "IIA":
+    case "IOA":
+      return "That pool could not serve a trade this size. It is the pool's depth rather than your amounts — try a smaller one.";
+    default:
+      /* The string itself, deliberately. It is what the contract said, and a
+         visitor can quote it; "Error" is what this used to say and cannot be
+         quoted, searched or acted on. */
+      return reason
+        ? `The contract refused this: ${reason}.`
+        : "The contract refused this without saying why.";
+  }
+}
+
+/** The plain-string reason of a revert, for the ones that carry no custom error. */
+function revertReason(e: BaseError): string | undefined {
+  const revert = e.walk((err) => err instanceof ContractFunctionRevertedError);
+  return revert instanceof ContractFunctionRevertedError ? revert.reason : undefined;
+}
+
 export function describeError(e: unknown): string | undefined {
   if (e instanceof BaseError) {
     if (e.walk((err) => err instanceof UserRejectedRequestError)) return undefined;
@@ -649,9 +1514,24 @@ export function describeError(e: unknown): string | undefined {
       const name = revert.data?.errorName;
       const args = (revert.data?.args ?? []) as readonly unknown[];
       switch (name) {
+        /**
+         * ⚠️ **THIS NOW CARRIES TWO REFUSALS THAT USED TO BE SEPARATE, and the
+         * advice has to cover both.** `maxCB` is the MINIMUM of the trailing
+         * windows and what selling the whole position would executably raise, so
+         * a ratio can be past the limit because the price says so OR because the
+         * pool is too thin to absorb the size on the way out — the old
+         * `InsufficientLiquidationCoverage`, which had its own error and is now
+         * folded in here.
+         *
+         * That is why "lock more" is qualified. It is the right advice when the
+         * window leg binds and the WRONG advice when the executable one does:
+         * locking more of a shallow coin makes the eventual sale bigger, so the
+         * quote gets worse and the ratio need not improve. Borrowing less always
+         * works; the other half is worth a clause rather than a promise.
+         */
         case "LtvTooHigh": {
           const bps = Number(args[0] ?? 0);
-          return `That works out at ${(bps / 100).toFixed(2)}% — past the ${MAX_LTV}% limit. Lock more, or borrow less.`;
+          return `That works out at ${(bps / 100).toFixed(2)}% — past the ${MAX_LTV}% limit. Borrow less. Locking more helps if the price is what is binding, but not if the coin's pool is too thin to sell this much through.`;
         }
         case "InsufficientCBLiquidity":
           return "The desk does not have that much $CB left to lend right now.";
@@ -686,24 +1566,58 @@ export function describeError(e: unknown): string | undefined {
           const bps = Number(args[0] ?? 0);
           return `${(bps / 10_000).toFixed(2)}x is outside the leverage this contract accepts. Reload the page to pick up its current limits.`;
         }
-        /* Not a fault in the request, and not something the visitor can fix by
-           changing an amount — so it says what is actually wrong and what ends
-           it. A V3 pool writes an observation only when it trades, and
-           `consult` refuses a newest observation older than a quarter of the
-           TWAP window, so an hour of quiet is enough to stop every borrow on
-           the site while nothing is misconfigured. */
-        /* "The moment somebody trades in it" is what this used to end with, and
-           it is not true — it sent somebody to swap the pool three times while
-           the oracle went on seeing nothing, because none of the three moved the
-           price out of its tick. The condition is a price-moving trade, and the
-           sentence now says so. */
-        case "DegradedOracle": {
-          const age = Number(args[0] ?? 0);
-          const max = Number(args[1] ?? 0);
-          return `The price feed has gone quiet — that pool last moved ${Math.round(age / 60)} minutes ago and the contract accepts at most ${Math.round(max / 60)}. It clears when a trade actually moves the price; one too small to shift it records nothing.`;
-        }
-        case "StaleOracle":
-          return "That pool does not have enough price history yet for the averaging window the contract uses.";
+        /**
+         * Nothing is configured. Not a fault in the request and not something
+         * any amount can fix — the deployment simply has no policy yet, and
+         * every borrow, top-up and withdrawal reverts with this until a manager
+         * runs `setRiskParams`.
+         *
+         * This was the LIVE state of the v2 proxy when the site was pointed at
+         * it, so it is a sentence somebody will actually read.
+         */
+        case "RiskParamsUnset":
+          return "The lending contract has not been configured yet — its risk limits are unset, so it refuses every new loan. Nothing here will work until an admin sets them. Repaying and closing are unaffected.";
+        /**
+         * Check 2. Deliberately unnumbered, because the contract's own error is:
+         * which of the six window comparisons tripped is not something a visitor
+         * can do anything different about, and "come back in a minute" is the
+         * whole of the useful answer.
+         *
+         * Worth being clear that this fires on ORDINARY volatility too, and that
+         * is intended rather than a false positive — a market that is genuinely
+         * moving fast is one where new debt should not be issued either.
+         */
+        case "MarketUnstable":
+          return "The price is moving too fast right now for the contract to lend against — its short and long averages disagree by more than it allows. Nothing is wrong with the amount; try again in a few minutes.";
+        /**
+         * The CB pool's DEPTH is moving abnormally — the check that replaced the
+         * old "has this pool been deep enough" floor.
+         *
+         * ⚠️ The remedy is not in the caller's hands at all, and saying so is the
+         * point: this is "the market is unsettled", not "your position is too
+         * big", and a visitor who reads it as the second will keep shrinking an
+         * amount that was never the problem. Unlike the floor it replaced it
+         * genuinely does clear on its own — depth that just arrived or just left
+         * settles within the hour — so "wait" is honest advice here where it was
+         * not before.
+         */
+        case "LiquidityUnstable":
+          return `The $CB pool's depth is moving too fast right now for the contract to lend against — liquidity has arrived or left in the last few minutes. That is the market rather than your amount, and it settles on its own. Try again shortly.`;
+        /* Raised by `UniswapOracle` for a pool that was never initialised. Its
+           two old companions, `StaleOracle` and `DegradedOracle`, are gone with
+           the oracle that raised them — the windows are anchored at the pool's
+           last observation now, so staleness no longer invalidates anything. */
+        case "UninitializedPool":
+          return "That pool was never initialised, so the contract cannot price it.";
+        /* The collateral token's own refusals, raised inside the contract's
+           `safeTransferFrom`. `approvalStep` is what should stop the first one
+           ever being seen; it is decoded anyway because a wallet that approves
+           less than it was asked for produces exactly this, and a raw selector
+           is not something anybody can act on. */
+        case "ERC20InsufficientAllowance":
+          return "This wallet has not approved enough of that coin for the contract to take. Try again — the approval step runs first and should clear it.";
+        case "ERC20InsufficientBalance":
+          return "That is more of the coin than this wallet holds.";
         /* The numbered version of this lives in `describeCloseError`, which
            knows the $CB decimals and can therefore say how much short. This is
            the fallback for any path that reaches the generic formatter — worth
@@ -711,6 +1625,27 @@ export function describeError(e: unknown): string | undefined {
            ToClose" is not a sentence. */
         case "InsufficientCollateralToClose":
           return "This loan's collateral will not raise enough $CB to clear its debt, so it cannot be closed this way.";
+        /**
+         * ⚠️ `Error` IS NOT A CONTRACT'S ERROR NAME. It is what viem calls the
+         * standard `Error(string)` revert — every `require(cond, "message")` and
+         * every bare string revert in Solidity — and the message is in `args[0]`,
+         * not in the name.
+         *
+         * This case exists because its absence produced "The contract refused
+         * this: Error.", which is the least useful sentence this file has ever
+         * shipped: it discards the one thing the revert actually carried. Worse,
+         * the `default` branch below matched it first and made the `OLD` check
+         * that used to sit after this switch unreachable — a whole branch of dead
+         * code that looked correct. Any string revert goes through
+         * `describeStringRevert` now, and unknown ones quote the string.
+         */
+        case "Error":
+          return describeStringRevert(revertReason(e) ?? String(args[0] ?? ""));
+        /* `Panic(uint256)` — Solidity's own assertion failures: overflow,
+           division by zero, a bad array index. Never the visitor's doing and
+           never actionable by them, so it says so rather than printing a code. */
+        case "Panic":
+          return "The contract hit an internal error on this call. That is a fault on our side, not something your amounts can fix.";
         default:
           if (name) return `The contract refused this: ${name}.`;
       }
