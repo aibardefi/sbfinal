@@ -48,11 +48,11 @@
  */
 
 import type { Address, WalletClient } from "viem";
-import { lendingAbi } from "./abi";
+import { lendingAbi, oracleAbi } from "./abi";
 import { DEPLOYMENT, publicClient } from "./chain";
 import { type CollateralToken } from "./protocol";
 import { approvalStep, type Step } from "./tx";
-import { quoteLeveredBuy, swapCostBps, swapFees } from "./swap";
+import { quoteLeveredBuy, swapCostBps, swapRoute } from "./swap";
 
 /**
  * How much to add to the estimate before sending `openLeveragedPosition`.
@@ -79,6 +79,9 @@ const GAS_BUFFER_BPS = 3_000n;
 const withGasBuffer = (estimate: bigint) => (estimate * (10_000n + GAS_BUFFER_BPS)) / 10_000n;
 
 const lending = { address: DEPLOYMENT.lending, abi: lendingAbi } as const;
+/* The valuation family lives here now, not on the lending contract — see
+   `chain.ts`. `windowMaxCB` is the only one this file reads. */
+const oracle = { address: DEPLOYMENT.oracle, abi: oracleAbi } as const;
 
 /** Basis points, as the contract counts them. */
 const BPS = 10_000;
@@ -478,33 +481,36 @@ export async function openLeveragedSteps({
      whole point of a multiple is that it is denominated in the seed. */
   const expectedBought = (lockWei * (leverageBps - BigInt(BPS))) / BigInt(BPS);
 
-  /* Both pool fees, read from the chain and compounded. A failure here must not
-     silently produce a ceiling of zero, so it falls back to the worst tier a
-     Uniswap V3 pool can have (1% twice) rather than to nothing. */
-  const { cbFee, collFee } = await swapFees(coin.address).catch(() => ({
-    cbFee: 10_000,
-    collFee: 10_000,
-  }));
+  /* Both pools of the route, read from the chain — the refs the quote needs and
+     the fee tiers the fallback needs. A failure here must not silently produce a
+     ceiling of zero, so the fees fall back to the worst tier a Uniswap pool
+     realistically has (1% twice) rather than to nothing. */
+  const route = await swapRoute(coin.address).catch(() => undefined);
 
   /* What that buy costs in $CB, along the route the contract will take. The
      fallback is the oracle's own valuation of the collateral inflated by the
      pool fees — knowingly short of the truth by whatever the price impact is,
-     which is why it is only reached when there is no view quoter to ask. It errs
-     tight, so it costs a retry rather than a bad loan. */
-  const quotedDebtCB = await quoteLeveredBuy({
-    cToken: coin.address,
-    amountOut: expectedBought,
-    collFee,
-    cbFee,
-  }).catch(async () => {
+     which is why it is only reached when the quoters cannot be asked. It errs
+     tight, so it costs a retry rather than a bad loan.
+
+     ⚠️ The fallback reaches for it far more often on this deployment than it
+     used to: `hopExactOutput` needs `riskParams()`, which REVERTS while nothing
+     is configured. An unconfigured deployment cannot open a levered position at
+     all, so this only decides which revert the visitor is shown. */
+  const feeBps = BigInt(swapCostBps(route?.cbFee ?? 10_000, route?.collFee ?? 10_000));
+  const windowFallback = async () => {
     const valued = await publicClient.readContract({
-      ...lending,
+      ...oracle,
       functionName: "windowMaxCB",
-      args: [coin.address, expectedBought],
+      args: [DEPLOYMENT.lending, coin.address, expectedBought],
     });
-    const feeBps = BigInt(swapCostBps(cbFee, collFee));
     return (valued * (BigInt(BPS) + feeBps)) / BigInt(BPS);
-  });
+  };
+  const quotedDebtCB = route
+    ? await quoteLeveredBuy({ route, cToken: coin.address, amountOut: expectedBought }).catch(
+        windowFallback
+      )
+    : await windowFallback();
 
   const { maxDebtCB } = leverageCeiling({ lockWei, leverage, quotedDebtCB, slippageBps });
 

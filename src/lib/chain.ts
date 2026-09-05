@@ -36,61 +36,69 @@ export const robinhoodChain = defineChain({
 /**
  * Deployment manifest for chain 4663.
  *
- * ⚠️ **THE PROXY MOVED AGAIN ON 2026-08-28, AND THE OLD ONE WAS NOT LEFT
- * RUNNING — IT WAS SWITCHED OFF.** `0xcC1078db…`, the address this file carried
- * until now, still exists and still answers `eth_call`, but its ERC-1967 slot was
- * repointed at `0xe3B37Ef5…`: 2.8 KB carrying nothing but the UUPS and
- * AccessControl surface. Every lending call against it — `MAX_LTV_BPS`,
- * `availableCB`, `collateralTokens`, `paused` — now reverts with EMPTY data.
+ * ⚠️ **EVERYTHING MOVED ON 2026-09-05 — THE LENDING PROXY, THE ORACLE AND THE
+ * LENT TOKEN ITSELF.** This is a full redeploy rather than an upgrade: the
+ * contract's own note says the storage layout changed with the `PoolRef` fields,
+ * so there was no upgrade path and the previous proxy at `0x5Dd81006…` is simply
+ * a different deployment now. Only `WETH` and `router` carry over, and both were
+ * read back rather than copied.
  *
- * That failure mode is the one worth remembering: a proxy accepts a call to a
- * selector its implementation does not have and reverts with nothing to decode,
- * so a site left on the old address does not show an error naming the problem.
- * It shows a page where every read failed for no stated reason. This is the
- * third time that shape has bitten this repo and the first time it was caused by
- * a deliberate decommission rather than a rename.
+ * ⚠️ **`$CB` IS A NEW TOKEN AT A NEW ADDRESS AND IT ANSWERS `CAPYBOOST`.** The
+ * old one at `0xab46accE…` is not this one. Nothing on the site holds a $CB
+ * balance across the move, and a wallet that approved the old lending contract
+ * has approved nothing here. `Market.cbSymbol` exists to make exactly this
+ * visible — it has now caught three different answers (`WN`, `CB`, `CAPYBOOST`)
+ * where the copy says "$CB" throughout.
  *
- * Two helper contracts join the lending proxy, both READ-ONLY MIRRORS rather
- * than parts of the protocol — CBLending does not call either and never will:
+ * ⚠️ **THE BIG SHAPE CHANGE: A POOL IS A STRUCT NOW, NOT AN ADDRESS.** Both
+ * AMMs are supported — `UniswapOracle.PoolRef` is `{ amm, v3Pool, v4Key }`,
+ * where V3 names a WETH-paired pool by address and V4 names a native-paired
+ * CBLaunch pool by its whole `PoolKey`. Every pricing read takes one of these,
+ * so `cbPool` is deliberately ABSENT from this manifest: there is no address to
+ * write down, and half a `PoolRef` in a constant is the drift this file keeps
+ * being rewritten over. `loadMarket` reads `cbPool()` off the lending contract
+ * and hands the struct straight to the oracle.
  *
- * - `oracle` (CBOracle) is the only way to read `UniswapOracle` at all. That
- *   library is `internal`, so it inlines into CBLending and has no address of
- *   its own. Unit prices for the ruler and the WETH sub-lines come from here.
- *   Verified still serving: `quoteTrailing`, `minTrailingLiquidity`,
- *   `trailingLiquidity` and `lastObservationAge` are all present in its code.
- * - `viewQuoter` is NOT in this manifest, deliberately. It is a field of
- *   `riskParams()` and is read from there — see `RiskParams.viewQuoter`. Writing
- *   it down here would be a second copy of a value the contract already
- *   publishes, and the one that goes stale.
+ * The CB pool on THIS deployment is V4: native/CAPYBOOST, 1% fee, tick spacing
+ * 200, behind the CBLaunch hook at `0xFE3158bc…`. Read, not assumed.
  *
- * ⚠️ **`lens` IS GONE, AND IT IS NOT COMING BACK.** `CBLendingLens` existed for
- * one reason: sizing a borrow needed the risk checks run backwards, because the
- * executable-coverage check was a SEPARATE, non-linear gate that nothing on the
- * client could compute. That check no longer stands beside the ratio — it is a
- * leg of `maxCB`, which is the single valuation the gate itself divides against.
- * So the borrow ceiling is now plain arithmetic on a number the contract hands
- * out: `maxCB * MAX_LTV_BPS / BPS`. No lens can be more accurate than the
- * function the gate actually calls, and one compiled from a different commit is
- * strictly worse — the old one at `0x80458CDc…` still has code and still answers
- * in terms of `byCoverage` and `byGlobalDebt`, two limits this contract does not
- * have. `src/lib/protocol.ts` does the arithmetic instead.
+ * ⚠️ **THE WHOLE VALUATION FAMILY LEFT THE LENDING CONTRACT.** `maxCB`,
+ * `maxCBView`, `windowMaxCB`, `maxCollateralForExactOutput` and `checkRisksView`
+ * are all gone from the implementation — checked by selector against its
+ * bytecode, not inferred from the source — and live on `CBOracle` under
+ * `(lending, cToken, …)` overloads that fetch the context back off the lending
+ * contract. `ltv` and `ltvView` stayed, because they take a position id.
  *
- * Verified by reading the chain rather than trusting the manifest, which is what
- * this file exists for. Read off the NEW proxy at block ~48,395,588: `CB()`,
- * `WETH()`, `router()` and `cbPool()` answer the same four addresses the
- * previous deployment used, so those carry over and are recorded here as read,
- * not as copied. `cbPoolFee()` 10000, MAX_LTV_BPS 8000, LIQ_THRESHOLD_BPS 9000,
- * MAX_LEVERAGE_BPS 45000, not paused.
+ * That makes the oracle load-bearing rather than a mirror, which is the reverse
+ * of what this file said for the last two deployments. CBLending CALLS it now:
+ * `_riskOracle()` is what every gate runs through, and `oracle` is set once at
+ * `initialize` with no setter. So the address here is read back off the proxy
+ * and the two cannot disagree — the old warning about a mirror compiled from a
+ * different commit no longer applies, because there is no second copy.
  *
- * ⚠️ **AND THIS ONE IS ACTUALLY USABLE, WHICH THE LAST ONE NEVER WAS.** The
- * three admin acts that stood between the previous manifest and a working borrow
- * have all been performed: `riskParams()` returns configured with all three
- * optional checks ON (10% deviation tolerance on both price and depth) and a
- * `viewQuoter` set, so the `…View` readings work; `collateralTokens()` holds one
- * token, CASHCAT at `0x020bfC65…` against a 1% pool, enabled, 1e18 minimum; and
- * `availableCB()` is 20,000,000 $CB. `nextPositionId()` is 3 with no positions
- * open, so two have already been opened and closed against it. Live, configured
- * and usable were three claims on the last deployment and are one on this.
+ * ⚠️ **`lens` IS STILL GONE AND STILL NOT COMING BACK.** `CBLendingLens` at
+ * `0x80458CDc…` answers in terms of `byCoverage` and `byGlobalDebt`, two limits
+ * this contract does not have. The entry rule is one division against a number
+ * the contract hands out — `debt <= maxCB * MAX_LTV_BPS / BPS` — so a lens
+ * cannot beat the function the gate itself calls.
+ *
+ * ⚠️ **LIVE, CONFIGURED AND USABLE ARE THREE CLAIMS AND ONLY THE FIRST HOLDS
+ * TODAY.** Read at block ~55,298,363, not assumed:
+ *   - `riskParams()` REVERTS `RiskParamsUnset` — `setRiskParams` has never run,
+ *     so every open, borrow and withdrawal fails closed. The screen says so in
+ *     words; see `Market.configured`.
+ *   - `collateralTokens()` is EMPTY. There is nothing to lend against yet.
+ *   - `availableCB()` is 0 and `nextPositionId()` is 1 — no inventory, and not
+ *     one position has ever been opened against this proxy.
+ *   - `paused()` false, `MAX_LTV_BPS` 8000, `LIQ_THRESHOLD_BPS` 9000,
+ *     `MIN/MAX_LEVERAGE_BPS` 10001/45000, `MAX_POSITION_DEBT_BPS` 2000.
+ *
+ * ⚠️ **AND THE CB POOL CANNOT BE PRICED YET EITHER**, which is a separate
+ * problem from the unset parameters and will outlast fixing them.
+ * `quoteTrailing` on it reverts `TargetPredatesPool` (`0x5f0414bf`): its last
+ * observation is ~5.2 hours old and the 2h window anchored there reaches back
+ * ~7.2 hours, which is before the pool existed. That clears with time and only
+ * with time — the same shape as `OLD` on a V3 pool, and the same advice.
  *
  * `deployBlock` is deliberately absent. The manifest did not supply one, and a
  * stale block number is worse than none: the only thing that would read it is a
@@ -98,12 +106,19 @@ export const robinhoodChain = defineChain({
  */
 export const DEPLOYMENT = {
   chainId: 4663,
-  lending: "0x5Dd810065C7E0CdC53d0113281eC001B18811B90" as Address,
-  /** CBOracle — the only readable surface onto `UniswapOracle`. See above. */
-  oracle: "0xF8Ed6455531F8d25A7a6eA6046C68693f4e11D62" as Address,
-  cb: "0xab46accEb52C3aBc3E891C17734CD0d09d9D38c9" as Address,
+  lending: "0xf99c7F2730092513833a7415dfDAcDCB307C0Ea8" as Address,
+  /**
+   * CBOracle — the pricing and risk engine the lending contract itself calls.
+   *
+   * ⚠️ NOT A MIRROR ANY MORE. Read back off `CBLending.oracle()` rather than
+   * copied from the deploy log, which is the only form of this value worth
+   * having: it is set once at `initialize` and has no setter, precisely so that
+   * a swappable oracle address cannot hand its holder the protocol's pricing.
+   */
+  oracle: "0x45b799AC7740e01F05D3c387D3AB9f52E4Cb9B70" as Address,
+  /** ⚠️ A NEW TOKEN, not the old `0xab46accE…`. Answers `CAPYBOOST`, 18 dp. */
+  cb: "0xc0DF3f08d055adec33aC9F98cF03450Fd8999B52" as Address,
   weth: "0x0Bd7D308f8E1639FAb988df18A8011f41EAcAD73" as Address,
-  cbPool: "0x3Ad2640Aa2a81d82117c8142BA82d45FfE8308b3" as Address,
   router: "0xCaf681a66D020601342297493863E78C959E5cb2" as Address,
 } as const;
 
@@ -111,27 +126,23 @@ export const DEPLOYMENT = {
  * Reference only. Never call this — see the note at the top of the file.
  *
  * Read back off the proxy's EIP-1967 slot rather than copied from a deploy log,
- * which is the only way this value is worth having. Four entries here have gone
+ * which is the only way this value is worth having. Six entries here have gone
  * stale that way already (`0x914c1a84…`, `0x150146df…`, `0x17237d84…`,
- * `0xa3e7817b…` then `0xc5749d32…`), and one of those staled twice on a proxy
- * this file was not even watching.
- *
- * This implementation was deployed and upgraded into on 2026-08-28, ~80 minutes
- * after the proxy itself — so the proxy's FIRST implementation, `0xfabFfDE2…`,
- * was already superseded before this file ever pointed at it. Nothing in the
- * site reads this constant at runtime for exactly that reason.
+ * `0xa3e7817b…`, `0xc5749d32…`, `0x1adb6344…`), and one of those staled twice
+ * on a proxy this file was not even watching.
  *
  * What it carries, checked by selector against its own bytecode rather than
- * against the source: `maxCB`, `maxCBView`, `windowMaxCB`, the six
- * `maxCB…ForExact…` quoting functions, `ltv`, `ltvView`, `checkRisksView`,
- * `riskParams`, `setLiquidator` and the four-argument `openLeveragedPosition`
- * (`f8f6e558`) are all PRESENT. `riskParamsSet`, `conservativeLtvBps`,
- * `liquidationLtv`, `isLiquidatable` and both arities of `liquidate` are
- * ABSENT — the first four were replaced by the functions above, and `liquidate`
- * was folded into `closeUsingCollateral`, which is now gated on owner OR
- * `LIQUIDATOR_ROLE` rather than being a second entry point.
+ * against the source. PRESENT: `collateralConfigs`, `cbPool`, `riskContext`,
+ * `riskParams`, `ltv`, `ltvView`, `activePositions`, and the four-argument
+ * `openLeveragedPosition` (`f8f6e558`, unchanged). ABSENT, and this is the part
+ * that matters: `maxCB(address,uint256)`, `maxCBView`, `windowMaxCB`,
+ * `checkRisksView(address)` and `maxCollateralForExactOutput(address,uint256)`
+ * are all gone — they moved to `CBOracle` with a `lending` argument in front.
+ * Calling the old shapes here is the failure this repo keeps meeting: a proxy
+ * accepts a call to a selector its implementation lacks and reverts with EMPTY
+ * data, so nothing on screen names the problem.
  */
-export const IMPLEMENTATION = "0x1adb634412b9d267d8d3534a5ce242caef1d2094" as Address;
+export const IMPLEMENTATION = "0xCc9594987839Ca351fE568DafCccD4d5d44A02Eb" as Address;
 
 export const publicClient = createPublicClient({
   chain: robinhoodChain,

@@ -69,26 +69,34 @@ import t from "./protocol/theme.module.css";
  * the prices come off chain either way, because a page that invents a coin list
  * is wrong whether or not it can sign.
  *
- * ⚠️ **WHAT THIS DOES NOT ASSERT IS THAT A BORROW WILL SUCCEED.** It did not on
- * the previous deployment and it does on this one, which is exactly why the flag
- * and the claim have to stay separate. Three admin acts stood between that proxy
- * and a working borrow for the whole time this site pointed at it —
- * `riskParams()` unset, `collateralTokens()` empty, `availableCB()` zero — and
- * none of them was anything this repo could perform.
+ * ⚠️ **WHAT THIS DOES NOT ASSERT IS THAT A BORROW WILL SUCCEED, AND ON THE
+ * CURRENT DEPLOYMENT IT WILL NOT.** That is exactly why the flag and the claim
+ * are separate. Three admin acts stand between a fresh proxy and a working
+ * borrow — `riskParams()` set, `collateralTokens()` non-empty, `availableCB()`
+ * funded — and none of them is anything this repo can perform.
  *
- * All three have now been done on `0x5Dd81006…`, read rather than assumed: the
- * risk parameters are configured with all three optional checks on, one
- * collateral is whitelisted, and the desk holds 20,000,000 $CB. The screen still
- * says each condition in its own words rather than presenting a form that cannot
- * submit — `depositBlocker` opens on `configured`, and the coin picker already
- * had the sentence for an empty roster — because the next deployment will start
- * from the unconfigured state again. Live and usable are different claims and
- * this flag only makes the first.
+ * Read off `0xf99c7F27…` rather than assumed: **none of the three has been done
+ * yet.** `riskParams()` reverts `RiskParamsUnset`, the collateral roster is
+ * empty and the desk holds nothing. The previous deployment reached the
+ * configured state late in its life and this one starts over, which is the
+ * pattern the screen was built for: it says each condition in its own words
+ * rather than presenting a form that cannot submit — `depositBlocker` opens on
+ * `configured`, and the coin picker already has the sentence for an empty
+ * roster. Live and usable are different claims and this flag only makes the
+ * first.
  *
- * ⚠️ And the old proxy is not merely superseded, it is SWITCHED OFF: its
- * implementation was repointed at a 2.8 KB admin-only contract, so every lending
- * read against it reverts with empty data. A site left on that address shows a
- * page where everything failed for no stated reason.
+ * ⚠️ There is a fourth condition on this deployment that no admin act clears
+ * quickly: the $CB pool cannot serve the two-hour price window yet and reverts
+ * `TargetPredatesPool`. It is a V4 pool younger than its own window needs, so it
+ * fixes itself with age and with nothing else. See `priceGapOf` in
+ * `protocol.ts`.
+ *
+ * ⚠️ And an abandoned proxy is not merely superseded — the one before last was
+ * SWITCHED OFF, its implementation repointed at a 2.8 KB admin-only contract, so
+ * every lending read against it reverts with empty data. A site left on a stale
+ * address shows a page where everything failed for no stated reason. This
+ * redeploy is a cleaner break: the storage layout changed, so it is a different
+ * deployment rather than a moved one.
  */
 const LIVE = true;
 
@@ -111,12 +119,15 @@ const LIVE = true;
  *
  * The real gate stays `leverageSupport()`, which reads the live implementation's
  * bytecode — so this flag is about whether to SHOW the control, and that one is
- * about whether it can work. Verified present on `0x1adb6344…`.
+ * about whether it can work. Verified present on `0xCc959498…`, the current
+ * implementation, by selector against its bytecode.
  *
- * ⚠️ `MAX_LEVERAGE_BPS` is 45_000 and 4.5x does NOT open against today's pools:
- * measured through the deployment's own quoter, a 3.5-seed buy costs 5.1% over
- * the oracle's valuation and lands the position at 81.7%, past the 80% cap. 4x
- * reaches 78.8% and clears. That is a property of these pools, not of the
+ * ⚠️ `MAX_LEVERAGE_BPS` is 45_000 and the reachable ceiling is well under it.
+ * Measured against the PREVIOUS deployment's pools, a 3.5-seed buy cost 5.1%
+ * over the oracle's valuation and landed the position at 81.7%, past the 80%
+ * cap, while 4x reached 78.8% and cleared. Nothing is whitelisted here yet, so
+ * treat those as the shape of the answer rather than the answer. That is a
+ * property of whichever pools are listed, not of the
  * contract, which is why the sheet warns from the live projection rather than
  * from the bound.
  */
@@ -383,7 +394,17 @@ export function ProtocolSection() {
            */
           coin?.gate.kind === "liquidityUnstable"
           ? `The ${BORROWED} pool's depth is moving too fast to lend against — liquidity has arrived or left in the last few minutes. That is the market, not your amount, and it settles on its own.`
-          : coin?.gate.kind === "marketUnstable"
+          : /* ⚠️ NOT THE SAME AS THE LINE ABOVE, AND NOT THE SAME AS `history`.
+               The depth check cannot READ the pool at all — a V4 pool left open
+               to outside liquidity has no depth history to compare windows
+               against — so it fails closed. It does not settle on its own, no
+               observation buffer needs growing, and waiting achieves nothing;
+               prices carry on working while borrowing stops. Both neighbouring
+               sentences would be confidently wrong about the cause and the
+               cure, which is why this has its own `RiskGate` kind. */
+            coin?.gate.kind === "depthUnreadable"
+            ? `The ${BORROWED} pool is open to outside liquidity, so the contract cannot check how its depth has moved — and it will not lend without that. This one is on us to fix; nothing you change here will help.`
+            : coin?.gate.kind === "marketUnstable"
             ? /* The call prices BOTH pools, so the refusal can be either one's
                  fault and the remedies differ — another coin fixes one and
                  nothing fixes the other. The deviation figures say which moved;

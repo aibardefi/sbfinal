@@ -13,7 +13,7 @@ import {
   projectLeverage,
   type LeverageSupport,
 } from "@/lib/loop";
-import { quoteLeveredBuy, swapCostBps, swapFees } from "@/lib/swap";
+import { quoteLeveredBuy, swapCostBps, swapRoute, type SwapRoute } from "@/lib/swap";
 import {
   borrowForLtv,
   describeBorrowError,
@@ -95,7 +95,12 @@ export function LoopSetup({
      different button outside re-seeds the slider rather than leaving it where
      the last visit left it, while dragging inside survives a re-render. */
   const [picked, setPicked] = useState<{ from: number; leverage: number }>();
-  const [fees, setFees] = useState<{ cbFee: number; collFee: number }>();
+  /* ⚠️ THE WHOLE ROUTE, NOT TWO FEE NUMBERS. A pool is a struct now and may be
+     on either AMM, so the refs are what the quote needs — and the fee tiers that
+     feed `swapCostBps` are not the same numbers the contract's quoting calls
+     take, because a V4 pool reports 0 for the router argument while its real fee
+     sits in the key. `SwapRoute` carries both, separately, for that reason. */
+  const [route, setRoute] = useState<SwapRoute>();
   /** undefined while the capability read is in flight. */
   const [support, setSupport] = useState<LeverageSupport>();
   const [explaining, setExplaining] = useState(false);
@@ -115,15 +120,15 @@ export function LoopSetup({
   const { state, send, reset } = useTx();
 
   useEffect(() => {
-    if (!open || !coin || fees) return;
+    if (!open || !coin || route) return;
     let cancelled = false;
-    void swapFees(coin.address)
-      .then((f) => !cancelled && setFees(f))
-      .catch(() => !cancelled && setError("Could not read the pool fees for this pair."));
+    void swapRoute(coin.address)
+      .then((r) => !cancelled && setRoute(r))
+      .catch(() => !cancelled && setError("Could not read the pools for this pair."));
     return () => {
       cancelled = true;
     };
-  }, [open, coin, fees]);
+  }, [open, coin, route]);
 
   /* Whether the deployed contract has `openLeveragedPosition` at all, and
      between which multiples — asked of the chain rather than assumed. The
@@ -139,7 +144,7 @@ export function LoopSetup({
   }, [open]);
 
   const busy = state.phase === "signing" || state.phase === "pending";
-  const feeBps = fees ? swapCostBps(fees.cbFee, fees.collFee) : undefined;
+  const feeBps = route ? swapCostBps(route.cbFee, route.collFee) : undefined;
 
   const min = support?.min ?? 1.0001;
   const max = support?.max ?? 4.5;
@@ -196,20 +201,15 @@ export function LoopSetup({
      last answer. */
   const [quote, setQuote] = useState<{ key: string; cost: bigint }>();
   const quoteKey =
-    open && coin && fees && expectedBought > 0n
-      ? `${coin.address}:${expectedBought}:${fees.collFee}:${fees.cbFee}`
+    open && coin && route && expectedBought > 0n
+      ? `${coin.address}:${expectedBought}:${route.collFee}:${route.cbFee}`
       : undefined;
 
   useEffect(() => {
-    if (!quoteKey || !coin || !fees) return;
+    if (!quoteKey || !coin || !route) return;
     let cancelled = false;
     const timer = window.setTimeout(() => {
-      void quoteLeveredBuy({
-        cToken: coin.address,
-        amountOut: expectedBought,
-        collFee: fees.collFee,
-        cbFee: fees.cbFee,
-      })
+      void quoteLeveredBuy({ route, cToken: coin.address, amountOut: expectedBought })
         .then((cost) => !cancelled && setQuote({ key: quoteKey, cost }))
         /* No view quoter, or a pool that cannot serve the quote. The projection
            falls back to the fee-only cost and says so via `plan.quoted`; the
@@ -220,7 +220,7 @@ export function LoopSetup({
       cancelled = true;
       window.clearTimeout(timer);
     };
-  }, [quoteKey, coin, fees, expectedBought]);
+  }, [quoteKey, coin, route, expectedBought]);
 
   const quotedCostCB = quote && quote.key === quoteKey ? quote.cost : undefined;
 
@@ -514,7 +514,7 @@ export function LoopSetup({
             ? "Enter an amount to lock first."
             : !support
               ? "Reading the contract…"
-              : "Reading the pool fees…"}
+              : "Reading the pools…"}
         </p>
       )}
 

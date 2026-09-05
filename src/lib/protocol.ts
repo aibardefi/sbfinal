@@ -9,7 +9,7 @@ import {
   parseUnits,
   type Address,
 } from "viem";
-import { erc20Abi, lendingAbi, oracleAbi } from "./abi";
+import { erc20Abi, lendingAbi, oracleAbi, poolFeeOf, type PoolRef } from "./abi";
 import { DEPLOYMENT, publicClient } from "./chain";
 import { coinColour, rosterEntry, rosterIndex } from "@/components/protocol/tokens";
 import { MAX_LTV, SAFETY_BPS } from "./health";
@@ -143,6 +143,16 @@ export type RiskParams = {
       capped at 100% the way `maxDeviationBps` is — liquidity doubling IS
       10_000 bps, which is a policy rather than a mistake. */
   historicalLiquidityDeviationBps: number;
+  /**
+   * The quoter every V4 hop uses, gate and `…View` readings alike — one contract
+   * where V3 needs two, because a `ViewQuoterV4` is already `view`.
+   *
+   * ⚠️ **NEW, AND ON THIS DEPLOYMENT IT IS THE ONE THAT MATTERS.** The CB pool
+   * is V4, so every quote either leg of `maxCB` makes on it goes through here and
+   * `viewQuoter` is not consulted at all. A deployment with `viewQuoter` set and
+   * this one zero has working V3 readings and no CB leg.
+   */
+  quoterV4: Address;
 };
 
 /**
@@ -172,6 +182,19 @@ export type RiskGate =
   /** The $CB pool's DEPTH is moving abnormally — `LiquidityUnstable`. Nothing
       the borrower can act on at any size, and it also clears on its own. */
   | { kind: "liquidityUnstable" }
+  /**
+   * The $CB pool's depth cannot be READ at all, so the depth check fails closed
+   * — `LiquidityHistoryUnavailable`, a V4 pool left open to outside liquidity.
+   *
+   * ⚠️ **ITS OWN KIND RATHER THAN FOLDED INTO `history`, WHICH IS WHERE IT
+   * NEARLY WENT.** Both are "a pool cannot answer", so the mapping is tempting
+   * and the sentence it inherits is wrong in the specific way this repo keeps
+   * deleting copy over: `history` says an admin must grow the observation
+   * buffer and then wait, and neither half applies. Nothing is missing from the
+   * buffer, waiting changes nothing, and the fix is closing the pool's
+   * liquidity. Prices keep working throughout; only borrowing stops.
+   */
+  | { kind: "depthUnreadable" }
   /** A pool cannot serve the two-hour read at all. An operator problem — grow
       the observation buffer and wait — not a market one, and emphatically not
       something trading fixes. */
@@ -193,10 +216,24 @@ export type CollateralToken = {
       repaying and adding collateral against it must stay reachable. */
   enabled: boolean;
   minCollateral: bigint;
-  /** The cToken/WETH pool that prices this coin and is the first hop of every
-      swap against it, and its fee tier. From `collateralConfigs`, so the pool the
-      screen prices against and the pool the contract routes through are one. */
-  pool: Address;
+  /**
+   * The pool that prices this coin and is the first hop of every swap against
+   * it. From `collateralConfigs`, so the pool the screen prices against and the
+   * pool the contract routes through are one.
+   *
+   * ⚠️ **A STRUCT, NOT AN ADDRESS.** It names a Uniswap V3 pool by address or a
+   * V4 CBLaunch pool by its whole `PoolKey`, and it is passed to the oracle
+   * whole — never rebuilt from parts, and never read for "the pool address",
+   * which does not exist on a V4 ref.
+   */
+  pool: PoolRef;
+  /**
+   * The fee tier that actually applies, in hundredths of a bip.
+   *
+   * ⚠️ Computed with `poolFeeOf`, NOT taken from `collateralConfigs().poolFee` —
+   * that field is the V3 router argument and is 0 on a V4 pool, which would
+   * price the swap as free.
+   */
   poolFee: number;
   /**
    * What one whole token is worth in WETH wei — at the oracle's MINIMUM of
@@ -390,16 +427,38 @@ const worstDeviationBps = (set: TrailingSet) =>
 /**
  * Why a `quoteTrailing` failed, in the three terms `PriceGap` names.
  *
- * `OLD` is a bare string revert raised by Uniswap's own `observe`, not a custom
- * error — there is no ABI entry that would decode it, so it is matched on the
- * reason string. That is the common one and the only one with a remedy.
+ * ⚠️ **THE SAME CONDITION ARRIVES TWO COMPLETELY DIFFERENT WAYS DEPENDING ON THE
+ * AMM, and testing one proves nothing about the other.** "This pool has less
+ * history than the two-hour window needs" is a bare `Error(string)` reading
+ * `OLD` from Uniswap's own `observe` on V3 — no ABI entry can decode it, so it
+ * is matched on the reason text — and a typed `TargetPredatesPool` from the
+ * CBLaunch hook on V4. Both are `history`; both are the common case; both have
+ * the same remedy, which is waiting.
+ *
+ * ⚠️ `TargetPredatesPool` is what this deployment's CB pool answers TODAY, so
+ * the V4 half of this is the half currently doing the work.
  */
 function priceGapOf(e: unknown): PriceGap {
   if (e instanceof BaseError) {
     const revert = e.walk((err) => err instanceof ContractFunctionRevertedError);
     if (revert instanceof ContractFunctionRevertedError) {
       if (revert.reason === "OLD") return "history";
-      if (revert.data?.errorName === "UninitializedPool") return "uninitialised";
+      switch (revert.data?.errorName) {
+        /* The pool cannot reach back far enough — the one a wait fixes. */
+        case "TargetPredatesPool":
+        case "ObservationsUnavailable":
+        case "HistoryUnreliable":
+          return "history";
+        /* The pool is not one this oracle can read at all: never initialised
+           (V3), or not a native-paired CBLaunch pool with observations on (V4).
+           An operator problem in every case, and not one that clears. */
+        case "UninitializedPool":
+        case "NotWethPair":
+        case "NotNativePair":
+        case "NotLaunchPool":
+        case "ObservationsDisabled":
+          return "uninitialised";
+      }
     }
   }
   return "unavailable";
@@ -442,7 +501,23 @@ function gateOf(e: unknown): RiskGate {
           return { kind: "marketUnstable" };
         case "LiquidityUnstable":
           return { kind: "liquidityUnstable" };
+        /* ⚠️ V4's spellings of "this pool cannot serve the two-hour read",
+           alongside the V3 `OLD` string above. `LiquidityHistoryUnavailable`
+           comes from the DEPTH check rather than a price read and gets its own
+           kind — see `RiskGate`, where the reasoning is that the `history`
+           sentence would be confidently wrong about both the cause and the
+           remedy. */
+        case "TargetPredatesPool":
+        case "ObservationsUnavailable":
+        case "HistoryUnreliable":
+          return { kind: "history" };
+        case "LiquidityHistoryUnavailable":
+          return { kind: "depthUnreadable" };
         case "UninitializedPool":
+        case "NotWethPair":
+        case "NotNativePair":
+        case "NotLaunchPool":
+        case "ObservationsDisabled":
           return { kind: "uninitialised" };
         case "RiskParamsUnset":
           return { kind: "unconfigured" };
@@ -477,9 +552,10 @@ export async function loadMarket(): Promise<Market> {
          closed at the reader is the same choice the gate makes. */
       publicClient.readContract({ ...lending, functionName: "riskParams" }).catch(() => undefined),
       publicClient.readContract({ ...lending, functionName: "totalDebtCB" }),
-      /* The CB/WETH pool read off the lending contract rather than off the
-         manifest. `CBOracle` prices whatever pool it is handed, so handing it one
-         from a constant would be the exact drift the mirror warning is about. */
+      /* The CB pool read off the lending contract rather than off the manifest.
+         ⚠️ A `PoolRef` STRUCT now, not an address — on this deployment it is a
+         V4 CBLaunch pool, which has no address to write down at all. It is
+         handed to the oracle whole. */
       publicClient.readContract({ ...lending, functionName: "cbPool" }),
     ]);
 
@@ -510,8 +586,12 @@ export async function loadMarket(): Promise<Market> {
   const cbUnitWeth = await publicClient
     .readContract({
       ...oracle,
+      /* ⚠️ TWO ARGUMENTS NOW. The pair is implied by the pool — every reading is
+         the pool's own token priced in ETH — so the `baseToken`/`quoteToken`
+         pair that used to say which way round this went is gone, and with it the
+         one genuine hazard of the old signature. */
       functionName: "quoteTrailing",
-      args: [cbPool, unit(cbDecimals), DEPLOYMENT.cb, DEPLOYMENT.weth],
+      args: [cbPool, unit(cbDecimals)],
     })
     .then((set) => {
       if (risk?.marketStabilityEnabled) {
@@ -547,13 +627,23 @@ export async function loadMarket(): Promise<Market> {
           /* The two market-wide checks, run by the contract, for this coin's
              pool and the CB pool together. One `eth_call` — it quotes nothing,
              so viem folds it into the multicall batch with everything else on
-             this refresh. */
+             this refresh.
+
+             ⚠️ ON THE ORACLE, AND IT TAKES THE LENDING ADDRESS. The
+             one-argument version on the lending contract is ABSENT from this
+             implementation — calling it would revert with empty data, so every
+             coin would show `unavailable` and the screen would say nothing was
+             wrong in particular. */
           publicClient
-            .readContract({ ...lending, functionName: "checkRisksView", args: [address] })
+            .readContract({ ...oracle, functionName: "checkRisksView", args: [DEPLOYMENT.lending, address] })
             .then((): RiskGate => ({ kind: "ok" }))
             .catch(gateOf),
         ]);
-        const [pool, poolFee, enabled, minCollateralAmount] = cfg;
+        /* ⚠️ ONE STRUCT, NOT FOUR VALUES. `collateralConfigs` returns a struct
+           whose first field is itself a `PoolRef`, so the old positional
+           destructuring does not merely rename fields — the bytes do not decode
+           into it at all. */
+        const { pool, enabled, minCollateralAmount } = cfg;
 
         /* Priced here, once per refresh, rather than on demand per keystroke.
            `quoteAtTick` is a mulDiv and so linear in the amount, which is what
@@ -567,7 +657,7 @@ export async function loadMarket(): Promise<Market> {
           .readContract({
             ...oracle,
             functionName: "quoteTrailing",
-            args: [pool, unit(meta.decimals), address, DEPLOYMENT.weth],
+            args: [pool, unit(meta.decimals)],
           })
           .then((set) => {
             if (risk?.marketStabilityEnabled) {
@@ -599,7 +689,10 @@ export async function loadMarket(): Promise<Market> {
           enabled,
           minCollateral: minCollateralAmount,
           pool,
-          poolFee: Number(poolFee),
+          /* The tier that applies, not the router argument — see `poolFeeOf`.
+             `cfg.poolFee` is 0 on a V4 pool and using it directly would report
+             a fee-free swap. */
+          poolFee: poolFeeOf(pool, Number(cfg.poolFee)),
           unitWeth,
           priceGap,
           unstable,
@@ -1043,7 +1136,17 @@ export function useBorrowLimit(
     let live = true;
     const timer = window.setTimeout(() => {
       publicClient
-        .simulateContract({ ...lending, functionName: "maxCB", args: [cToken, collateralAmount] })
+        /* ⚠️ ON THE ORACLE, WITH THE LENDING ADDRESS IN FRONT.
+           `maxCB(address,uint256)` is ABSENT from this implementation — the
+           whole valuation family moved — and a call to a selector a proxy's
+           implementation lacks reverts with EMPTY data, which this `catch`
+           would swallow silently. The Max button would simply never appear and
+           nothing on screen would say why. */
+        .simulateContract({
+          ...oracle,
+          functionName: "maxCB",
+          args: [DEPLOYMENT.lending, cToken, collateralAmount],
+        })
         .then(({ result }) => {
           if (!live) return;
           setEntry({
@@ -1101,9 +1204,9 @@ export function usePositionBorrowLimit(
         args: [positionId],
       });
       const { result } = await publicClient.simulateContract({
-        ...lending,
+        ...oracle,
         functionName: "maxCB",
-        args: [cToken, collateralAmount],
+        args: [DEPLOYMENT.lending, cToken, collateralAmount],
       });
       return borrowLimitFrom({
         maxCB: result,
@@ -1169,11 +1272,12 @@ export function useWithdrawLimit(positionId?: bigint): { max?: bigint; loading: 
 
       const [windowValue, coverageOn] = await Promise.all([
         // Linear, so one reading inverts by proportion: the fraction of today's
-        // collateral whose window value is `needed`.
+        // collateral whose window value is `needed`. On the oracle now, like
+        // every other reading that takes a cToken and an amount.
         publicClient.readContract({
-          ...lending,
+          ...oracle,
           functionName: "windowMaxCB",
-          args: [cToken, collateralAmount],
+          args: [DEPLOYMENT.lending, cToken, collateralAmount],
         }),
         /* ⚠️ ASKED, NOT ASSUMED. `maxCollateralForExactOutput` quotes whatever it
            is given regardless of `liquidationCoverageEnabled` — that switch
@@ -1190,9 +1294,9 @@ export function useWithdrawLimit(positionId?: bigint): { max?: bigint; loading: 
       const byExecutable = coverageOn
         ? await publicClient
             .simulateContract({
-              ...lending,
+              ...oracle,
               functionName: "maxCollateralForExactOutput",
-              args: [cToken, needed],
+              args: [DEPLOYMENT.lending, cToken, needed],
             })
             .then(({ result }) => result)
             .catch(() => 0n)
@@ -1351,15 +1455,23 @@ export function describeCloseError(
   if (shortfall !== undefined)
     return `Selling this loan's ${collSymbol} does not raise enough ${cbSymbol} to clear the debt — it comes up ${formatAmount(shortfall, cbDecimals)} ${cbSymbol} short. Add that much to your wallet and use Repay, or add collateral and try again.`;
 
-  /* SwapRouter02's own revert, and it reaches here for exactly one reason: the
-     swap would have spent more collateral than the floor allows. The contract
-     catches the router's failure, re-measures, finds the sale *would* have
-     covered the debt, and bubbles this original error rather than reporting a
+  /* The swap would have spent more collateral than the floor allows. The
+     contract catches the failure, re-measures, finds the sale *would* have
+     covered the debt, and bubbles the original error rather than reporting a
      shortfall that is not there — so this is the price having moved, not the
-     position being short. */
+     position being short.
+
+     ⚠️ TWO SPELLINGS OF ONE FAILURE. SwapRouter02 predates custom errors and
+     says "Too much requested" as a string on a V3 leg; `UniswapSwapper` raises
+     the typed `TooMuchRequested(needed, max)` on a V4 leg. Matching only the
+     string was correct until this deployment and is now the half that never
+     fires against the $CB pool. */
   if (e instanceof BaseError) {
     const revert = e.walk((err) => err instanceof ContractFunctionRevertedError);
-    if (revert instanceof ContractFunctionRevertedError && revert.reason === "Too much requested")
+    if (
+      revert instanceof ContractFunctionRevertedError &&
+      (revert.reason === "Too much requested" || revert.data?.errorName === "TooMuchRequested")
+    )
       return "The pool moved while this was on its way, and closing now would leave you less collateral than you set as your floor — so nothing happened. Re-quote, or allow a wider tolerance.";
   }
 
@@ -1396,6 +1508,28 @@ export function describeBorrowError(
           const [newDebt, cap] = [cb(args[0]), cb(args[1])];
           if (newDebt && cap)
             return `One loan may owe at most ${cap} ${cbSymbol} — a share of what the desk holds — and this would put it at ${newDebt} ${cbSymbol}. Borrow less, or open a second position for the rest.`;
+          break;
+        }
+        /**
+         * The levered buy cost more $CB than the ceiling allowed.
+         *
+         * ⚠️ **THE MOST LIKELY WAY A LEVERAGE TRANSACTION FAILS ON THIS
+         * DEPLOYMENT**, because the $CB pool is V4 and the V4 swapper raises this
+         * typed error where SwapRouter02 would have said "Too much requested" as
+         * a string. Unlike the string, it carries both numbers.
+         *
+         * ⚠️ **BOTH FIGURES ARE IN $CB HERE AND THAT IS NOT TRUE OF THE ERROR IN
+         * GENERAL.** The units are whichever token the failing leg was selling —
+         * $CB for a levered open, the COLLATERAL for a close. This function is
+         * only ever reached from the borrow paths, and of those only the levered
+         * open swaps at all, so the denomination is safe. `describeCloseError`
+         * deliberately says the same thing without figures for exactly this
+         * reason.
+         */
+        case "TooMuchRequested": {
+          const [needed, max] = [cb(args[0]), cb(args[1])];
+          if (needed && max)
+            return `The buy came to ${needed} ${cbSymbol} against the ${max} ${cbSymbol} ceiling this page set, so nothing happened and nothing was spent. The pool moved, or the trade was large enough to move it. Raise the slippage allowance, or use a smaller multiple.`;
           break;
         }
         /* ⚠️ TWO CASES WERE DELETED HERE, NOT MOVED.
@@ -1603,12 +1737,65 @@ export function describeError(e: unknown): string | undefined {
          */
         case "LiquidityUnstable":
           return `The $CB pool's depth is moving too fast right now for the contract to lend against — liquidity has arrived or left in the last few minutes. That is the market rather than your amount, and it settles on its own. Try again shortly.`;
-        /* Raised by `UniswapOracle` for a pool that was never initialised. Its
-           two old companions, `StaleOracle` and `DegradedOracle`, are gone with
-           the oracle that raised them — the windows are anchored at the pool's
-           last observation now, so staleness no longer invalidates anything. */
+        /* Raised by `UniswapOracle` for a V3 pool that was never initialised.
+           Its two old companions, `StaleOracle` and `DegradedOracle`, are gone
+           with the oracle that raised them — the windows are anchored at the
+           pool's last observation now, so staleness no longer invalidates
+           anything. */
         case "UninitializedPool":
           return "That pool was never initialised, so the contract cannot price it.";
+        /**
+         * ⚠️ **THE V4 SPELLING OF `OLD`, AND THE LIVE CONDITION ON THIS
+         * DEPLOYMENT'S $CB POOL.** The window is anchored at the pool's LAST
+         * observation and reaches two hours further back, so a pool last traded
+         * five hours ago needs seven hours of recorded history — which is why
+         * the advice is not "trade it".
+         *
+         * ⚠️ A trade makes this WORSE before it makes it better: it moves the
+         * anchor forward, so the window reaches further back still. The only
+         * thing that fixes it is the pool getting older. Saying otherwise is the
+         * mistake this repo already paid for once, when somebody traded a pool
+         * three times against an oracle message that suggested it.
+         */
+        case "TargetPredatesPool":
+          return "That pool is not old enough yet — the contract averages over two hours ending at the pool's last trade, and its history does not reach back that far. It fixes itself with time; trading will not speed it up.";
+        case "ObservationsUnavailable":
+          return "That pool has not recorded a single price yet, so there is nothing for the contract to average. It needs its first trades before anything can be lent against it.";
+        /* The hook missed a stretch it should have recorded, so any window
+           crossing that gap is refused. It carries the moment the history broke,
+           but the number is a timestamp rather than anything a visitor can act
+           on, so it is not put in the sentence. */
+        case "HistoryUnreliable":
+          return "That pool has a gap in its recorded price history, and the two-hour window the contract averages over crosses it. It clears once the gap is old enough to fall outside the window.";
+        /* Pool-shape refusals: the oracle was pointed at something it cannot
+           read. Never the visitor's doing and never fixed by any amount. */
+        case "NotWethPair":
+        case "NotNativePair":
+        case "NotLaunchPool":
+        case "ObservationsDisabled":
+          return "That pool is not one the contract can price — it is not paired the way the oracle requires, or it does not record the price history the contract needs. That is a setup problem on our side, not something your amounts can fix.";
+        /**
+         * A V4 pool left open to outside liquidity has no knowable depth
+         * history, so the depth check cannot run and fails closed.
+         *
+         * ⚠️ Note where this bites: prices keep working and borrowing does not.
+         * A closed pool's active liquidity is constant by construction, which is
+         * the only reason the others have a history to compare against.
+         */
+        case "LiquidityHistoryUnavailable":
+          return "The $CB pool is open to outside liquidity, so the contract cannot check how its depth has moved — and it refuses to lend without that. Nothing here will work until an admin changes it.";
+        /**
+         * A swap needed more input than the caller allowed.
+         *
+         * ⚠️ **THE TYPED V4 TWIN OF THE STRING "Too much requested".** Same
+         * failure, two spellings, reached through two different branches of this
+         * function depending on which AMM the leg was on — and this deployment's
+         * $CB pool is V4, so this is the branch that runs here. The numbered
+         * versions live in `describeCloseError` and `describeBorrowError`, which
+         * know the $CB decimals.
+         */
+        case "TooMuchRequested":
+          return "The swap would have cost more than the ceiling this page set, so nothing happened and nothing was spent. The pool moved, or the trade was big enough to move it. Try again, or allow a wider tolerance.";
         /* The collateral token's own refusals, raised inside the contract's
            `safeTransferFrom`. `approvalStep` is what should stop the first one
            ever being seen; it is decoded anyway because a wallet that approves

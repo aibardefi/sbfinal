@@ -27,7 +27,8 @@ non-production branch to its own URL and leaves the domain alone.
 | Artwork budget | `--art` on `.stage` in `globals.css`; each section converts it |
 | Borrow screen | `src/components/ProtocolSection.tsx` + `protocol/`; `LIVE` arms it |
 | Chain layer | `src/lib/` — `chain` `rpc` `abi` `protocol` `wallet` `tx`; viem, no wagmi |
-| Sizing a borrow | `maxCB` via `useBorrowLimit` — arithmetic again; the lens is gone |
+| Pools | `PoolRef` structs (V3 *or* V4), never addresses — `PoolRef`/`poolFeeOf` in `abi.ts` |
+| Sizing a borrow | `CBOracle.maxCB(lending, …)` via `useBorrowLimit`; the lens is gone |
 | Leverage | on; `SHOW_LEVERAGE` in `ProtocolSection.tsx` still hides it if needed |
 | Wallets | `src/lib/connectors.ts` is the registry — add one there, not in the panel |
 | Wallet session | `src/lib/useWalletConnection.ts` → `Providers` → `useWallet()` context |
@@ -92,12 +93,27 @@ applying any fix.** `…/assets/kapibara.webp?v=2` is a URL no cache can hold, s
 it proves server-vs-cache in five seconds. That test was reached after a
 Cloudflare purge and a settings change — wrong order, and it cost an hour.
 
+**The public buy link is a decision, not a derived value, and it was just
+exercised as one.** `TOKEN_ADDRESS` in `links.ts` is written out as a literal so
+that repointing the lending contract cannot silently redirect "Buy $CB" at
+whatever token the new deployment lends. On 2026-09-05 the two disagreed, that
+was reported rather than resolved, and the owner then chose the new token
+(`0xc0DF3f08…`). ⚠️ **The input currency moved with it: `inputCurrency=ETH`, a
+literal, not an address.** The $CB pool is V4 and paired against NATIVE ETH, and
+there is no WETH pool for it at any tier — so the old WETH input would open a
+swap page the visitor cannot fund, which looks exactly like a working link.
+`collateralBuyUrl` still defaults to WETH because every collateral so far has
+been a V3 WETH pair; a V4 collateral needs `NATIVE_CURRENCY` and nothing will
+report that it did not.
+
 **Say what you did not verify.** `cykablyat.vip` is unreachable from the agent
 sandbox (proxy 403). Local checks are not live checks; report the difference.
 The chain, unlike the website, *is* reachable: `curl` the RPC and read the
 contract before believing a manifest. Doing that is how we learned chain 4663 is
 mainnet, that only one collateral token is whitelisted where the page listed
-six, and that the lent token calls itself `WN`.
+six, and that the lent token has answered three different things while the copy
+said "$CB" throughout — `WN`, then `CB`, now `CAPYBOOST`. `Market.cbSymbol` is
+read on every poll for exactly that reason.
 
 **`next dev` is not this site, and a bug found there may not exist.** Buttons on
 the borrow screen were dead on an iPhone and nowhere else. Nothing in the CSS or
@@ -156,18 +172,46 @@ its low digits, which is why `exactAmount` exists beside `formatAmount` and why
 revert reaches the visitor as a sentence instead of a paid-for failure; do not
 replace that with a client-side guess at the limit.
 
-**The protocol moved again, and this time the old proxy was switched OFF.**
-`0x5Dd81006…` is the current CBLending, behind implementation `0x1adb6344…`, with
-`CBOracle` at `0xF8Ed6455…`. `0xcC1078db…` is the previous one and it is not
-merely superseded: its implementation slot was repointed at `0xe3B37Ef5…`, 2.8 KB
-carrying only the UUPS and AccessControl surface, so every lending read against it
-now reverts with **empty data**. That is the worst shape this failure takes — a
-proxy accepts a call to a selector its implementation lacks and reverts with
-nothing to decode, so the site does not show an error naming the problem, it shows
-a page where every read failed for no stated reason. Third time this shape has
-bitten here, first time by deliberate decommission rather than rename.
-`CB`, `WETH`, `router` and `cbPool` carry over unchanged — read back off the new
-proxy, not copied.
+**The protocol moved AGAIN on 2026-09-05, and this one is a FULL REDEPLOY with
+a new $CB token.** `0xf99c7F27…` is the current CBLending, behind implementation
+`0xCc959498…`, with `CBOracle` at `0x45b799AC…` and `CB` at `0xc0DF3f08…` — which
+answers **CAPYBOOST**, not `CB`, and is not the old `0xab46accE…`. Only `WETH`
+and `router` carry over, and both were read back rather than copied. There was no
+upgrade path: the contract's own note says the storage layout changed with the
+`PoolRef` fields, so `0x5Dd81006…` is simply a different deployment now rather
+than a superseded one. Nothing survives the move — no position, no balance, no
+approval.
+
+**A pool is a STRUCT now, and that is the change that touches everything.** Both
+AMMs are supported: `UniswapOracle.PoolRef` is `{ amm, v3Pool, v4Key }`, where V3
+names a WETH-paired pool by address and V4 names a native-paired CBLaunch pool by
+its whole `PoolKey`. So `cbPool()` and `collateralConfigs().pool` are no longer
+addresses, `quoteTrailing` lost its `baseToken`/`quoteToken` pair (the pool
+implies it), and `collateralConfigs` returns one struct where it used to return
+four flat values. **This deployment's $CB pool is V4** — native/CAPYBOOST, 1%,
+tick spacing 200, hook `0xFE3158bc…` — so the V4 branch is the live one, not the
+theoretical one. Never rebuild a `PoolRef` from parts; read it and pass it whole.
+
+**`poolFee` IS ZERO ON A V4 POOL AND ZERO IS NOT A FEE.** `collateralConfigs().poolFee`
+and `cbPoolFee()` are the V3 router argument, which the contract validates as 0
+on V4 because the real fee lives in the key. Pass them to the contract's own
+quoting calls verbatim; use `poolFeeOf` in `abi.ts` for any arithmetic on this
+side. Reading them as "the fee" tells the leverage sheet the buy is free, on the
+one pool every position borrows through.
+
+**The whole valuation family LEFT the lending contract for `CBOracle`.**
+`maxCB`, `maxCBView`, `windowMaxCB`, `maxCollateralForExactOutput` and
+`checkRisksView` are ABSENT from the implementation — checked by selector against
+its bytecode — and live on the oracle under `(lending, cToken, …)` overloads that
+fetch the context back with `IRiskContextSource(lending).riskContext(cToken)`.
+`ltv` and `ltvView` stayed, because they take a position id. There are also
+`(RiskContext, …)` overloads; do not use them, because assembling that struct by
+hand is four reads to rebuild what the lending contract publishes in one.
+
+**And the oracle is NOT a mirror any more, which reverses two deployments of
+warnings.** CBLending calls it: `_riskOracle()` is what every gate runs through,
+the address is set once at `initialize` with no setter, and it is read back off
+the proxy. There is no second inlined copy left to drift.
 
 **The whole pricing surface moved out of the lending contract, then a valuation
 moved back in.** `quoteCollateralInWeth` and `quoteCBInWeth` went first; `ltvBps`
@@ -198,8 +242,8 @@ inversions. Dividing anyway understates it, which hands somebody a withdrawal th
 simulate then refuses.
 
 **Two of the three checks are the contract's to answer, not the screen's.**
-`checkRisksView(cToken)` runs market stability and CB-pool depth in the gate's own
-order and reverts with the reason; the site used to mirror both from
+`CBOracle.checkRisksView(lending, cToken)` runs market stability and CB-pool depth
+in the gate's own order and reverts with the reason; the site used to mirror both from
 `quoteTrailing` and a liquidity floor. The mirror has now been wrong twice over —
 the depth check stopped being a floor and became a *stability* test — so it was
 deleted rather than rescaled. Deviation figures are still read, but only to put a
@@ -242,25 +286,55 @@ The previous `TwapOracle` rejected any observation older than a quarter of its
 window, which is why a quiet pool killed the site and why somebody once traded a
 pool three times to no effect. `UniswapOracle` anchors every window at the pool's
 *last observation*, so staleness is irrelevant — a pool nobody has touched for a
-day prices perfectly. What it needs is that the buffer SPAN two hours, and volume
-cannot shorten a span: the remedy is `increaseObservationCardinalityNext` and then
-waiting. `StaleOracle`, `DegradedOracle`, `ZeroWindow` were deleted from the ABI
-rather than left behind, because an error decoder for a revert that can no longer
-happen is a sentence the site is ready to tell somebody about a mechanism the
-contract does not have. What replaces them is `OLD` — a bare *string* revert from
-Uniswap's own `observe`, with no ABI entry, matched on `reason`.
+day prices perfectly. What it needs is that the buffer SPAN two hours.
+`StaleOracle`, `DegradedOracle`, `ZeroWindow` were deleted from the ABI rather
+than left behind, because an error decoder for a revert that can no longer happen
+is a sentence the site is ready to tell somebody about a mechanism the contract
+does not have.
 
-**Read it before believing any of it, including this.** Live, configured and
-usable are three claims, and on the previous proxy only the first held for the
-whole time this site pointed at it — `riskParamsSet()` false, `collateralTokens()`
-empty, `availableCB()` 0. All three hold on `0x5Dd81006…`, read not assumed: risk
-parameters configured with all three optional checks on at 10% tolerances and a
-`viewQuoter` set, one collateral whitelisted (CASHCAT, `0x020bfC65…`, 1% pool,
-1e18 minimum), 20,000,000 $CB of inventory, `nextPositionId` 3 with none open.
-`maxCB` and `maxCBView` were checked against each other at the head block and
-agree to the wei, which is what makes the `…View` twins safe to batch. The next
-deployment starts from the unconfigured state again, so the screen keeps saying
-each condition in its own words.
+**The same failure now arrives in two completely different spellings, and testing
+one proves nothing about the other.** "This pool has less history than the
+two-hour window needs" is a bare *string* revert `OLD` from Uniswap's own
+`observe` on V3 — no ABI entry can decode it, matched on `reason` — and a typed
+`TargetPredatesPool` from the CBLaunch hook on V4. The V4 side has three more:
+`ObservationsUnavailable` (nothing recorded yet), `HistoryUnreliable(brokenAt)` (a
+gap in the recording the window crosses), and `LiquidityHistoryUnavailable`, which
+is the DEPTH check refusing a V4 pool left open to outside liquidity — prices keep
+working and borrowing does not. `priceGapOf` and `gateOf` in `protocol.ts` catch
+both families; catching one looks fixed while half the pools say nothing.
+
+**Anchoring makes "trade it" worse than useless as advice, and this is the third
+time that has needed writing down.** The 2h window starts at the pool's last
+observation and reaches two hours further back, so a pool last traded five hours
+ago needs seven hours of recorded history. A trade moves the anchor forward and
+therefore reaches back further still. **The $CB pool on the current deployment is
+in exactly this state right now**: `lastObservationAge` ~18,900s and
+`quoteTrailing` reverting `TargetPredatesPool`. Only age fixes it.
+
+**`TooMuchRequested(needed, max)` is the V4 twin of the string "Too much
+requested".** SwapRouter02 predates custom errors and reverts with text on a V3
+leg; `UniswapSwapper` raises a typed error on a V4 leg. Since the $CB pool is V4,
+this is the shape a levered open takes when the buy costs more than `maxDebtCB` —
+the single most likely way a leverage transaction fails here — and unlike the
+string it carries both figures. ⚠️ Its units are whichever token the failing leg
+was SELLING: $CB for a levered open, the COLLATERAL for a close. That is why
+`describeBorrowError` prints the numbers and `describeCloseError` deliberately
+does not.
+
+**Read it before believing any of it, including this. Live, configured and
+usable are three claims and TODAY ONLY THE FIRST HOLDS.** Read off
+`0xf99c7F27…` at block ~55,298,363, not assumed: `riskParams()` REVERTS
+`RiskParamsUnset`, so `setRiskParams` has never run and every open, borrow and
+withdrawal fails closed; `collateralTokens()` is EMPTY; `availableCB()` is 0 and
+`nextPositionId()` is 1, so not one position has ever been opened against it.
+Constants read fine — `MAX_LTV_BPS` 8000, `LIQ_THRESHOLD_BPS` 9000,
+`MIN/MAX_LEVERAGE_BPS` 10001/45000, `MAX_POSITION_DEBT_BPS` 2000, not paused.
+The screen already says each condition in its own words, which is the whole
+reason it was built that way. ⚠️ Because nothing is configured, **the `…View`
+twins could not be checked against their non-view counterparts** the way the
+previous deployment's pair were, and no borrow, withdrawal or levered open on
+this deployment has been exercised end to end by anybody. Those are unverified
+claims, not verified ones.
 
 **`Error` is not an error name.** The formatter printed "The contract refused
 this: Error." because viem calls the standard `Error(string)` revert — every
@@ -295,18 +369,29 @@ enough to offer a multiple that reverts.
 **Size the ceiling from a QUOTE, never from the oracle plus the fees.** Slippage
 is the caller's — `maxSlippageBps` is gone and is not coming back — and the
 tempting way to build the ceiling is to price `(L-1)` seeds off the oracle and add
-the two pool fees. Measured through the deployment's own `viewQuoter`, that lands
-~6.5 percentage points short: a 3.5 CASHCAT buy quotes ~21,289 $CB against a
-fee-only estimate of ~20,007, because price impact on a shallow memecoin pool is
-several times the fees. Every levered open sized that way reverts, on every
-attempt, for a reason nothing on screen would explain. The contract publishes four
-quoting readings and **none of them is this direction** — `quoteExactOutput` along
-the sell path is what the levered buy needs, and it is quoted internally and never
-exposed, so `swap.ts` asks the view quoter directly. That is also the only raw
-quoter call in the repo, and it sizes the borrower's own ceiling, never a limit.
+the two pool fees. Measured on the previous deployment that landed ~6.5 percentage
+points short, because price impact on a shallow memecoin pool is several times the
+fees. Every levered open sized that way reverts, on every attempt, for a reason
+nothing on screen would explain.
 
-**`MAX_LEVERAGE_BPS` is 45_000 and 4.5x does not open.** Measured live: 4x lands
-at 78.8% and clears, 4.5x lands at 81.7% and reverts `LtvTooHigh`. The cap is a
+**The hand-built Uniswap V3 path is gone and could not have survived.** `swap.ts`
+used to pack `cToken | collFee | WETH | cbFee | CB` and ask a QuoterV2 directly,
+because the contract quoted the levered buy internally and never published it. A
+V4 pool has no path at all — it is addressed by a `PoolKey` through a different
+quoter — so on this deployment that call could not be made. `CBOracle.hopExactOutput`
+is the contract's own hop, dispatching on the AMM, and it is exactly what
+`_buyCollateral` calls to plan the same swap. Two calls in the contract's order:
+the ETH the collateral costs (collateral pool, `tokenToWeth: false`), then the CB
+that much ETH costs (CB pool, `tokenToWeth: true`). ⚠️ `tokenToWeth` is the
+direction of the SWAP, not the quote — the V3 path is reversed for exact-output
+and the V4 `zeroForOne` is negated, so a flipped flag quotes the opposite trade
+and returns a plausible number. ⚠️ It needs `riskParams()`, which reverts while
+nothing is configured, so the fee-only fallback is reached far more often now.
+
+**`MAX_LEVERAGE_BPS` is 45_000 and the reachable ceiling is far below it.**
+⚠️ The figures below were measured against the PREVIOUS deployment's pools
+(4x at 78.8% clearing, 4.5x at 81.7% reverting `LtvTooHigh`) and nothing has been
+whitelisted on this one, so they are the shape of the answer and not the answer. The cap is a
 contract bound; the reachable ceiling is a property of whatever pools are
 whitelisted, so the sheet warns from the live projection rather than the bound —
 and feeding it the pool fees instead of the quote shows 4.5x at a comfortable
