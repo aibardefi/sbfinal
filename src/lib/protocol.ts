@@ -317,7 +317,9 @@ export type Market = {
    * **False blocks everything**: opening, borrowing and withdrawing all revert
    * `RiskParamsUnset` while it is. It was false on the PREVIOUS proxy for the
    * whole time this site pointed at it, which is why the screen says so in words
-   * rather than presenting a form that cannot submit. It is true on this one.
+   * rather than presenting a form that cannot submit. It is false on this one
+   * too — `riskParams()` reverts `RiskParamsUnset`, recorded at block
+   * ~55,298,363. Re-read before relying on this.
    *
    * ⚠️ Derived from `riskParams()` REVERTING, not from a `riskParamsSet()` call
    * — that function was deleted. The contract now fails closed at the reader:

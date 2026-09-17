@@ -97,8 +97,13 @@ export const robinhoodChain = defineChain({
  * problem from the unset parameters and will outlast fixing them.
  * `quoteTrailing` on it reverts `TargetPredatesPool` (`0x5f0414bf`): its last
  * observation is ~5.2 hours old and the 2h window anchored there reaches back
- * ~7.2 hours, which is before the pool existed. That clears with time and only
- * with time — the same shape as `OLD` on a V3 pool, and the same advice.
+ * ~7.2 hours, which is before the pool existed. On V3, `OLD` clears with time
+ * (or `increaseObservationCardinalityNext`). On V4, `TargetPredatesPool` does
+ * NOT clear with time alone — the window is anchored at the pool's last
+ * observation, so without a trade the anchor is fixed and waiting changes
+ * nothing. A trade moves the anchor forward, then time lets the span grow.
+ * ⚠️ Derived from the prose and numbers in this file, not from bytecode (RPC
+ * blocked at the sandbox proxy).
  *
  * `deployBlock` is deliberately absent. The manifest did not supply one, and a
  * stale block number is worse than none: the only thing that would read it is a
